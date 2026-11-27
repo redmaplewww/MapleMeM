@@ -220,6 +220,36 @@ CREATE TABLE IF NOT EXISTS session_digest (
 );
 CREATE INDEX IF NOT EXISTS idx_digest_project ON session_digest(project_id);
 CREATE INDEX IF NOT EXISTS idx_digest_updated ON session_digest(updated_at);
+
+-- 7-day observation ledger: one row per agent session, split by the
+-- install cutoff into ``baseline`` vs ``active``.  ``audit_*`` columns are
+-- human labels and are never overwritten by a re-scan.
+CREATE TABLE IF NOT EXISTS observe_event (
+    event_key       TEXT PRIMARY KEY,      -- "<agent>:<session_id>"
+    agent           TEXT NOT NULL,
+    session_id      TEXT NOT NULL,
+    project_id      TEXT DEFAULT '',
+    cwd             TEXT DEFAULT '',
+    period          TEXT NOT NULL,         -- "baseline" | "active"
+    started_at      TEXT NOT NULL,         -- ISO8601
+    day             TEXT NOT NULL,         -- "YYYY-MM-DD"
+    triggered_read  INTEGER DEFAULT 0,
+    read_files      TEXT DEFAULT '[]',
+    triggered_write INTEGER DEFAULT 0,
+    cited_fact      INTEGER DEFAULT 0,
+    user_correction INTEGER DEFAULT 0,
+    cache_hit_rate  REAL DEFAULT -1.0,     -- 0..100, -1 when unknown
+    audit_label     TEXT DEFAULT '',       -- "" | "correct" | "wrong" | "na"
+    audit_note      TEXT DEFAULT '',
+    scanned_at      TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_observe_period_day ON observe_event(period, day);
+CREATE INDEX IF NOT EXISTS idx_observe_session ON observe_event(session_id);
+
+CREATE TABLE IF NOT EXISTS observe_config (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
 """
 
 _FTS_SCHEMA = """
@@ -764,6 +794,128 @@ class Store:
         else:
             row = self._conn.execute("SELECT MAX(updated_at) FROM session_digest").fetchone()
         return age_seconds(row[0] if row else None)
+
+    # -- observe ledger -----------------------------------------------------
+
+    def observe_config(self) -> Dict[str, str]:
+        rows = self._conn.execute("SELECT key, value FROM observe_config").fetchall()
+        return {r["key"]: r["value"] for r in rows}
+
+    def observe_set_config(self, **values: Any) -> Dict[str, str]:
+        with self._write_lock:
+            for key, value in values.items():
+                if value is None:
+                    continue
+                self._conn.execute(
+                    "INSERT INTO observe_config(key, value) VALUES (?,?) "
+                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    (str(key), str(value)),
+                )
+        return self.observe_config()
+
+    _OBSERVE_INSERT_COLS = (
+        "event_key", "agent", "session_id", "project_id", "cwd", "period",
+        "started_at", "day", "triggered_read", "read_files", "triggered_write",
+        "cited_fact", "user_correction", "cache_hit_rate", "audit_label",
+        "audit_note", "scanned_at",
+    )
+
+    def observe_upsert_event(self, event: Dict[str, Any]) -> Dict[str, Any]:
+        """Insert/refresh one observed session.
+
+        ``audit_label`` / ``audit_note`` are deliberately *not* part of the
+        ``DO UPDATE`` set: a manual human label must survive every re-scan.
+        """
+        row = {
+            "event_key": str(event["event_key"]),
+            "agent": str(event.get("agent") or ""),
+            "session_id": str(event.get("session_id") or ""),
+            "project_id": str(event.get("project_id") or ""),
+            "cwd": str(event.get("cwd") or ""),
+            "period": str(event["period"]),
+            "started_at": str(event["started_at"]),
+            "day": str(event["day"]),
+            "triggered_read": int(bool(event.get("triggered_read"))),
+            "read_files": json.dumps(list(event.get("read_files") or []), ensure_ascii=False),
+            "triggered_write": int(bool(event.get("triggered_write"))),
+            "cited_fact": int(bool(event.get("cited_fact"))),
+            "user_correction": int(bool(event.get("user_correction"))),
+            "cache_hit_rate": float(event.get("cache_hit_rate", -1.0)),
+            "audit_label": str(event.get("audit_label") or ""),
+            "audit_note": str(event.get("audit_note") or ""),
+            "scanned_at": str(event.get("scanned_at") or iso()),
+        }
+        cols = self._OBSERVE_INSERT_COLS
+        updates = ", ".join(
+            f"{c}=excluded.{c}" for c in cols if c not in ("event_key", "audit_label", "audit_note")
+        )
+        sql = (
+            f"INSERT INTO observe_event({', '.join(cols)}) "
+            f"VALUES ({', '.join('?' for _ in cols)}) "
+            f"ON CONFLICT(event_key) DO UPDATE SET {updates}"
+        )
+        with self._write_lock:
+            self._conn.execute(sql, tuple(row[c] for c in cols))
+        return row
+
+    def observe_events(
+        self,
+        period: Optional[str] = None,
+        limit: int = 100000,
+    ) -> List[Dict[str, Any]]:
+        if period:
+            rows = self._conn.execute(
+                "SELECT * FROM observe_event WHERE period=? ORDER BY started_at DESC LIMIT ?",
+                (period, int(limit)),
+            ).fetchall()
+        else:
+            rows = self._conn.execute(
+                "SELECT * FROM observe_event ORDER BY started_at DESC LIMIT ?",
+                (int(limit),),
+            ).fetchall()
+        out: List[Dict[str, Any]] = []
+        for r in rows:
+            d = dict(r)
+            try:
+                d["read_files"] = json.loads(d.get("read_files") or "[]")
+            except (ValueError, TypeError):
+                d["read_files"] = []
+            out.append(d)
+        return out
+
+    def observe_find_events(self, token: str) -> List[Dict[str, Any]]:
+        """Resolve a full session id / event key, else a prefix, to events."""
+        t = str(token or "").strip()
+        if not t:
+            return []
+        rows = self._conn.execute(
+            "SELECT * FROM observe_event WHERE event_key=? OR session_id=? ORDER BY started_at DESC",
+            (t, t),
+        ).fetchall()
+        if not rows:
+            like = t + "%"
+            rows = self._conn.execute(
+                "SELECT * FROM observe_event WHERE session_id LIKE ? OR event_key LIKE ? "
+                "ORDER BY started_at DESC",
+                (like, like),
+            ).fetchall()
+        out: List[Dict[str, Any]] = []
+        for r in rows:
+            d = dict(r)
+            try:
+                d["read_files"] = json.loads(d.get("read_files") or "[]")
+            except (ValueError, TypeError):
+                d["read_files"] = []
+            out.append(d)
+        return out
+
+    def observe_set_audit(self, event_key: str, label: str, note: str = "") -> int:
+        with self._write_lock:
+            cur = self._conn.execute(
+                "UPDATE observe_event SET audit_label=?, audit_note=? WHERE event_key=?",
+                (str(label), str(note or ""), str(event_key)),
+            )
+        return int(cur.rowcount or 0)
 
     def reindex_fts(self) -> int:
         if not getattr(self, "fts_enabled", False):

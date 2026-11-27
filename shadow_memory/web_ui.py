@@ -63,6 +63,7 @@ input:focus,select:focus,textarea:focus{border-color:var(--accent)}
 .btn.primary:hover{filter:brightness(1.08)}
 .btn.ghost{background:transparent}
 .btn.danger{color:var(--bad);border-color:rgba(239,68,68,.35)}
+.btn.ok{color:var(--ok);border-color:rgba(34,197,94,.35)}
 .btn.block{width:100%}
 .btn.sm{padding:4px 8px;font-size:11px}
 
@@ -311,6 +312,35 @@ pre.src{margin:0;padding:12px;border:1px solid var(--line);border-radius:6px;bac
             · 卸载：`smem uninstall --yes`（先备份再移除受控块，不留残迹）。
           </div>
         </div>
+        <div class="card">
+          <h3>7 天触发率与准确率观测
+            <span class="mono" id="obsCutoff" style="color:var(--fg-faint);font-weight:400;font-size:10px"></span>
+          </h3>
+          <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:8px">
+            <span class="mono" id="obsRange" style="color:var(--fg-faint);font-size:10.5px">加载中…</span>
+            <span style="flex:1"></span>
+            <button class="btn sm" id="btnObsStart" title="把当前时刻锁定为配置分界线，并扫一次配置前基线">锁定分界线</button>
+            <button class="btn sm primary" id="btnObsScan">立即扫描观测</button>
+          </div>
+          <table>
+            <thead><tr>
+              <th>指标</th><th style="width:92px">配置前基线</th>
+              <th style="width:92px">配置后实测</th><th style="width:66px">变化</th>
+            </tr></thead>
+            <tbody id="obsMetrics"></tbody>
+          </table>
+          <div class="sec-label" style="padding:12px 0 4px">每日趋势</div>
+          <table>
+            <thead><tr>
+              <th style="width:82px">日期</th><th style="width:58px">阶段</th><th style="width:48px">会话</th>
+              <th style="width:66px">触发读</th><th style="width:66px">触发写</th>
+              <th style="width:66px">准确率</th><th style="width:66px">缓存</th>
+            </tr></thead>
+            <tbody id="obsDaily"></tbody>
+          </table>
+          <div class="sec-label" style="padding:12px 0 4px">待人工复核 · 最近 10 条触发会话</div>
+          <div id="obsPending"></div>
+        </div>
       </div>
     </section>
   </main>
@@ -503,6 +533,97 @@ async function loadAgents(){
   }
 }
 
+/* ---------- observe（7 天触发率 / 准确率看板） ---------- */
+const obsPct = (v)=> (v===null||v===undefined||v===""||v<0) ? "—" : (Math.round(v*10)/10)+"%";
+const obsNum = (v)=> (v===null||v===undefined) ? "—" : String(v);
+function obsRow(label, bv, av, dv){
+  return '<tr><td>'+esc(label)+'</td><td class="mono">'+bv+'</td>'+
+         '<td class="mono">'+av+'</td><td class="mono">'+dv+'</td></tr>';
+}
+function obsDelta(b, a, pct){
+  if(b===null||b===undefined||a===null||a===undefined||b<0||a<0) return "—";
+  const d = Math.round((a-b)*10)/10;
+  const txt = (d>0?"+":"")+d+(pct?"%":"");
+  const color = d>0 ? "var(--ok)" : (d<0 ? "var(--bad)" : "var(--fg-faint)");
+  return '<span style="color:'+color+'">'+esc(txt)+'</span>';
+}
+function renderObserve(r){
+  r = r || {};
+  const b = r.baseline || {}, a = r.active || {};
+  $("obsCutoff").textContent = r.baseline_cutoff_iso
+    ? ("分界线 "+String(r.baseline_cutoff_iso).replace("T"," ").replace("Z",""))
+    : "未设置分界线";
+  $("obsRange").textContent = "窗口 ±"+(r.window_days||7)+" 天 · 基线 "+(b.sessions||0)+
+    " 会话 / 实测 "+(a.sessions||0)+" 会话";
+  $("obsMetrics").innerHTML =
+    obsRow("会话数", obsNum(b.sessions||0), obsNum(a.sessions||0),
+           obsDelta(b.sessions||0, a.sessions||0, false)) +
+    obsRow("触发读记忆率", obsPct(b.trigger_read_rate), obsPct(a.trigger_read_rate),
+           obsDelta(b.trigger_read_rate, a.trigger_read_rate, true)) +
+    obsRow("触发写记忆率", obsPct(b.trigger_write_rate), obsPct(a.trigger_write_rate),
+           obsDelta(b.trigger_write_rate, a.trigger_write_rate, true)) +
+    obsRow("代理准确率", obsPct(b.proxy_precision), obsPct(a.proxy_precision),
+           obsDelta(b.proxy_precision, a.proxy_precision, true)) +
+    obsRow("人工核验",
+           b.audited_count ? (obsPct(b.audited_precision)+" ("+b.audited_count+")") : "—",
+           a.audited_count ? (obsPct(a.audited_precision)+" ("+a.audited_count+")") : "—", "—") +
+    obsRow("平均缓存命中", obsPct(b.avg_cache_hit_rate), obsPct(a.avg_cache_hit_rate),
+           obsDelta(b.avg_cache_hit_rate, a.avg_cache_hit_rate, true));
+
+  const db = $("obsDaily"); db.innerHTML = "";
+  const daily = (r.daily||[]).slice(-14);
+  for(const d of daily){
+    const tr = document.createElement("tr");
+    tr.innerHTML = '<td class="mono">'+esc(d.date)+'</td>'+
+      '<td>'+esc(d.period==="baseline"?"配置前":"配置后")+'</td>'+
+      '<td class="mono">'+esc(d.sessions)+'</td>'+
+      '<td class="mono">'+obsPct(d.trigger_read_rate)+'</td>'+
+      '<td class="mono">'+obsPct(d.trigger_write_rate)+'</td>'+
+      '<td class="mono">'+obsPct(d.proxy_precision)+'</td>'+
+      '<td class="mono">'+obsPct(d.avg_cache_hit_rate)+'</td>';
+    db.appendChild(tr);
+  }
+  if(!daily.length){
+    db.innerHTML = '<tr><td colspan="7" style="color:var(--fg-faint)">'+
+      '暂无观测数据，点右上「立即扫描观测」</td></tr>';
+  }
+
+  const box = $("obsPending"); box.innerHTML = "";
+  const pending = r.pending_audit || [];
+  for(const p of pending){
+    const row = el("div","agent-row");
+    const left = el("div");
+    const flags = (p.cited_fact ? "引用短ID" : "未引用") + " · " +
+                  (p.user_correction ? "有纠偏信号" : "无纠偏");
+    left.innerHTML = '<div style="font-size:11.5px">'+esc(p.agent)+' · '+
+      '<span class="mono">'+esc(String(p.session_id).slice(0,12))+'</span></div>'+
+      '<div class="p">'+esc(p.day)+' · '+esc(flags)+'</div>';
+    const right = el("div"); right.style.display="flex"; right.style.gap="6px";
+    const good = el("button","btn sm ok","✓ 准确");
+    const wrong = el("button","btn sm danger","✕ 误报");
+    good.onclick = ()=>obsAudit(p.session_id, "correct");
+    wrong.onclick = ()=>obsAudit(p.session_id, "wrong");
+    right.append(good, wrong);
+    row.append(left, right);
+    box.appendChild(row);
+  }
+  if(!pending.length){
+    box.innerHTML = '<div class="p" style="color:var(--fg-faint);font-size:11px">'+
+      '暂无待复核会话。触发记忆的会话会出现在这里。</div>';
+  }
+}
+async function loadObserve(){
+  const d = await api("/api/observe");
+  renderObserve(d.report || d);
+}
+async function obsAudit(sid, label){
+  try{
+    const d = await api("/api/observe/audit", {method:"POST", body:JSON.stringify({session_id:sid, label:label})});
+    toast("已打标 "+(label==="correct"?"准确":"误报")+" · "+String(d.session_id||sid).slice(0,8));
+    await loadObserve();
+  }catch(e){ toast(e.message,true); }
+}
+
 /* ---------- inspector ---------- */
 function clearInsp(){
   $("inspTitle").textContent="检查器";
@@ -615,7 +736,7 @@ async function refreshAll(){
     if(S.tab==="facts") await loadFacts();
     if(S.tab==="sessions") await loadSessions();
     if(S.tab==="shadow") await loadShadow();
-    if(S.tab==="agents") await loadAgents();
+    if(S.tab==="agents"){ await loadAgents(); await loadObserve(); }
   }catch(e){ toast(e.message,true); }
   finally{ refreshing=false; }
 }
@@ -625,7 +746,10 @@ function switchTab(name){
   ["facts","sessions","shadow","agents"].forEach(k=>{ $("panel-"+k).hidden = (k!==name); });
   if(name==="sessions") loadSessions().catch(e=>toast(e.message,true));
   if(name==="shadow") loadShadow().catch(e=>toast(e.message,true));
-  if(name==="agents") loadAgents().catch(e=>toast(e.message,true));
+  if(name==="agents"){
+    loadAgents().catch(e=>toast(e.message,true));
+    loadObserve().catch(e=>toast(e.message,true));
+  }
   if(name==="facts") loadFacts().catch(e=>toast(e.message,true));
 }
 document.querySelectorAll(".tab").forEach(t=>t.onclick=()=>switchTab(t.dataset.tab));
@@ -662,6 +786,25 @@ $("btnSync").onclick = async ()=>{
     await loadStatus(); await loadProjects(); await refreshAll(); }
   catch(e){ toast(e.message,true); }
   finally{ b.disabled=false; b.textContent="↻ 立即同步"; }
+};
+$("btnObsScan").onclick = async ()=>{
+  const b=$("btnObsScan"); b.disabled=true; b.textContent="扫描中…";
+  try{
+    const d=await api("/api/observe/scan",{method:"POST",body:JSON.stringify({})});
+    const rep=d.report||{};
+    renderObserve(rep);
+    toast("扫描完成：基线 "+((rep.baseline&&rep.baseline.sessions)||0)+
+          " / 实测 "+((rep.active&&rep.active.sessions)||0)+" 会话");
+  }catch(e){ toast(e.message,true); }
+  finally{ b.disabled=false; b.textContent="立即扫描观测"; }
+};
+$("btnObsStart").onclick = async ()=>{
+  if(!confirm("把当前时刻锁定为「配置分界线」？此前的 7 天将作为基线，已有的分界线和基线会被覆盖。")) return;
+  try{
+    const d=await api("/api/observe/scan",{method:"POST",body:JSON.stringify({reset:true})});
+    renderObserve(d.report||{});
+    toast("已锁定分界线，基线扫描完成");
+  }catch(e){ toast(e.message,true); }
 };
 document.querySelectorAll("[data-copy]").forEach(b=>b.onclick=async ()=>{
   try{ await navigator.clipboard.writeText(b.dataset.copy); toast("已复制"); }

@@ -18,6 +18,7 @@ from . import __version__
 from .compiler import compile_project, consume_inbox, read_shadow_file
 from .daemon import Daemon, run_sync
 from .onboard import inspect_agents
+from .observe import audit_event, build_report, init_experiment, scan_sessions
 from .store import Store
 
 DEFAULT_HOST = "127.0.0.1"
@@ -120,6 +121,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(self._api_shadow(qs))
             elif path == "/api/agents":
                 self._json({"ok": True, "agents": inspect_agents(self.state.store, self.state.home)})
+            elif path == "/api/observe":
+                self._json({"ok": True, **build_report(self.state.store)})
             elif path.startswith("/api/facts/") and path.endswith("/chain"):
                 fid = path[len("/api/facts/") : -len("/chain")].strip("/")
                 self._json(self._api_chain(fid))
@@ -145,6 +148,10 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(self._api_compile(body))
             elif path == "/api/inbox/consume":
                 self._json(self._api_consume(body))
+            elif path == "/api/observe/scan":
+                self._json(self._api_observe_scan(body))
+            elif path == "/api/observe/audit":
+                self._json(self._api_observe_audit(body))
             elif path.startswith("/api/facts/") and path.endswith("/forget"):
                 fid = path[len("/api/facts/") : -len("/forget")].strip("/")
                 self._json(self._api_forget(fid, body))
@@ -295,6 +302,30 @@ class Handler(BaseHTTPRequestHandler):
         res = consume_inbox(self.state.store, proj)
         compiled = compile_project(self.state.store, proj, force_agents_sync=True)
         return {"ok": True, "inbox": res, "compiled": compiled}
+
+    def _api_observe_scan(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        store = self.state.store
+        window = body.get("window_days")
+        window_days = int(window) if window else None
+        if body.get("reset"):
+            init_experiment(
+                store,
+                window_days=window_days or 7,
+                reset=True,
+            )
+        scan = scan_sessions(store, home=self.state.home, window_days=window_days)
+        return {"ok": True, "scan": scan, "report": build_report(store)}
+
+    def _api_observe_audit(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        session_id = str(body.get("session_id") or "").strip()
+        if not session_id:
+            raise ValueError("session_id required")
+        label = str(body.get("label") or "").strip()
+        if not label:
+            raise ValueError("label required (correct|wrong|na)")
+        return audit_event(
+            self.state.store, session_id, label, str(body.get("note") or "")
+        )
 
     def _recompile(self, project_id: Optional[str]) -> None:
         if not project_id:

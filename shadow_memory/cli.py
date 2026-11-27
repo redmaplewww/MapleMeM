@@ -317,6 +317,158 @@ def cmd_start(args) -> int:
     return cmd_web(args)
 
 
+def _pct_cell(value: Any) -> str:
+    if value is None:
+        return "—"
+    v = float(value)
+    return "—" if v < 0 else f"{v:.1f}%"
+
+
+def _delta_cell(value: Any, *, pct: bool = True) -> str:
+    if value is None:
+        return "—"
+    v = float(value)
+    unit = "pp" if pct else ""
+    return f"{'+' if v > 0 else ''}{v:g}{unit}"
+
+
+def _print_observe_report(report: Dict[str, Any]) -> None:
+    b = report.get("baseline") or {}
+    a = report.get("active") or {}
+    d = report.get("delta") or {}
+    print(bold("7 天观测对比"))
+    print(_kv("分界线", report.get("baseline_cutoff_iso") or dim("未设置")))
+    print(_kv("窗口", f"配置前后各 {report.get('window_days')} 天"))
+    print()
+    print(
+        f"  {dim('指标'.ljust(14))} {dim('配置前基线'.rjust(12))} "
+        f"{dim('配置后实测'.rjust(12))} {dim('变化'.rjust(10))}"
+    )
+    rows = [
+        ("会话数", "sessions", False),
+        ("触发读记忆率", "trigger_read_rate", True),
+        ("触发写记忆率", "trigger_write_rate", True),
+        ("代理准确率", "proxy_precision", True),
+        ("平均缓存命中率", "avg_cache_hit_rate", True),
+    ]
+    for label, key, pct in rows:
+        left = (
+            _pct_cell(b.get(key))
+            if pct
+            else str(int(b.get(key) or 0))
+        )
+        right = (
+            _pct_cell(a.get(key))
+            if pct
+            else str(int(a.get(key) or 0))
+        )
+        delta = _delta_cell(d.get(key), pct=pct)
+        print(f"  {label.ljust(14)} {left.rjust(12)} {right.rjust(12)} {delta.rjust(10)}")
+    audit_line = (
+        f"{_pct_cell(a.get('audited_precision'))} "
+        f"({a.get('audited_count', 0)} 条已复核, correct={a.get('audited_correct', 0)}, "
+        f"wrong={a.get('audited_wrong', 0)})"
+    )
+    print(f"  {'人工核验准确率'.ljust(14)} {audit_line}")
+    pending = report.get("pending_audit") or []
+    if pending:
+        print()
+        print(bold("待人工复核") + dim(f"  （最近 {len(pending)} 条触发会话）"))
+        for p in pending[:5]:
+            flags = "引用短ID" if p.get("cited_fact") else "未引用"
+            flags += " · 有纠偏信号" if p.get("user_correction") else " · 无纠偏"
+            print(
+                "  "
+                + accent(str(p.get("session_id"))[:8])
+                + dim(f"  {p.get('agent')} · {p.get('day')} · {flags}")
+            )
+        if pending:
+            sid = str(pending[0].get("session_id"))[:8]
+            print(
+                dim("  打标： ")
+                + accent(f"{PROG} observe audit {sid} --label correct|wrong --note \"...\"")
+            )
+
+
+def cmd_observe(args) -> int:
+    from . import observe as observe_mod
+
+    action = getattr(args, "observe_action", None)
+    if not action:
+        print(bad("用法： smem observe start|run|audit"), file=sys.stderr)
+        print(dim(f"  {PROG} observe start [--window 7]      锁定分界线并扫配置前基线"))
+        print(dim(f"  {PROG} observe run [--save]            增量扫描并打印对比"))
+        print(dim(f"  {PROG} observe audit <id> --label correct|wrong|na"))
+        return 2
+
+    store = _store(args)
+    try:
+        if action == "start":
+            info = observe_mod.init_experiment(
+                store, window_days=args.window, reset=bool(getattr(args, "reset", False))
+            )
+            print(bold("观测分界线"))
+            print(_kv("时间", info["baseline_cutoff_iso"]))
+            print(_kv("窗口", f"配置前后各 {info['window_days']} 天"))
+            if not info.get("created"):
+                print(dim("  （已有分界线，保持不变；如需重设加 --reset）"))
+            scan = observe_mod.scan_sessions(
+                store, home=args.home, window_days=info["window_days"]
+            )
+            print(_kv("本次扫描", f"{scan['events']['total']} 会话"
+                                   f"（基线 {scan['events']['baseline']} / 实测 {scan['events']['active']}）"))
+            for err in scan.get("errors") or []:
+                print(bad("  ! " + err))
+            print()
+            _print_observe_report(observe_mod.build_report(store))
+            return 0
+
+        if action == "run":
+            scan = observe_mod.scan_sessions(store, home=args.home, window_days=args.window)
+            report = observe_mod.build_report(store)
+            print(bold("本次扫描") + dim(f"  {scan['events']['total']} 会话 "
+                                        f"(基线 {scan['events']['baseline']} / "
+                                        f"实测 {scan['events']['active']})"))
+            for err in scan.get("errors") or []:
+                print(bad("  ! " + err))
+            print()
+            _print_observe_report(report)
+            if getattr(args, "save", False):
+                path = observe_mod.export_report(report)
+                print()
+                print(ok("✓ 日报已写入 ") + accent(path))
+            return 0
+
+        if action == "audit":
+            label = args.label
+            if not label:
+                label = (
+                    "correct"
+                    if getattr(args, "correct", False)
+                    else "wrong"
+                    if getattr(args, "wrong", False)
+                    else "na"
+                    if getattr(args, "na", False)
+                    else ""
+                )
+            res = observe_mod.audit_event(store, args.session_id, label, args.note or "")
+            print(ok("✓ 已打标") + f" {accent(res['session_id'][:8])} → {res['label']}")
+            print(_kv("Agent", res["agent"]))
+            print(_kv("事件键", res["event_key"]))
+            if res["note"]:
+                print(_kv("备注", res["note"]))
+            _print_observe_report(observe_mod.build_report(store))
+            return 0
+
+        print(bad(f"未知动作：{action}"), file=sys.stderr)
+        return 2
+    except (KeyError, ValueError) as exc:
+        print(bad("错误：" + str(exc)), file=sys.stderr)
+        return 2
+    finally:
+        store.close()
+
+
 def cmd_inspect(args) -> int:
     store = _store(args)
     try:
@@ -430,6 +582,29 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--cwd", default=None)
     sp.add_argument("--file", default=None, help="直接打印某个影子文件")
     sp.set_defaults(func=cmd_inspect)
+
+    sp = sub.add_parser("observe", parents=[common], help="7 天触发率 / 准确率观测")
+    sp.set_defaults(func=cmd_observe)
+    osp = sp.add_subparsers(dest="observe_action", metavar="<start|run|audit>")
+
+    o = osp.add_parser("start", parents=[common], help="锁定配置分界线并扫描配置前基线")
+    o.add_argument("--window", type=int, default=7, help="窗口天数（默认 7）")
+    o.add_argument("--reset", action="store_true", help="重设已有分界线（会丢弃旧基线）")
+    o.set_defaults(func=cmd_observe)
+
+    o = osp.add_parser("run", parents=[common], help="增量扫描并打印配置前后对比")
+    o.add_argument("--window", type=int, default=None, help="临时覆盖窗口天数")
+    o.add_argument("--save", action="store_true", help="落盘 Markdown 日报到数据目录 reports/")
+    o.set_defaults(func=cmd_observe)
+
+    o = osp.add_parser("audit", parents=[common], help="人工抽样打标（correct / wrong / na）")
+    o.add_argument("session_id", help="完整 session_id、agent:session 或前 8 位前缀")
+    o.add_argument("--label", choices=["correct", "wrong", "na"], default=None)
+    o.add_argument("--correct", action="store_true", help="等价于 --label correct")
+    o.add_argument("--wrong", action="store_true", help="等价于 --label wrong")
+    o.add_argument("--na", action="store_true", help="等价于 --label na")
+    o.add_argument("--note", default=None, help="复核备注")
+    o.set_defaults(func=cmd_observe)
 
     return p
 
