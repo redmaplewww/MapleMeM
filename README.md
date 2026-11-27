@@ -1,4 +1,4 @@
-# shadow-memory
+# MapleMeM (shadow-memory)
 
 > 让 Claude Code、Codex、ZCode、Antigravity 共用一份**影子记忆**——跨 Agent、跨 Session，纯本机、零依赖。
 
@@ -26,8 +26,8 @@
 ### 1. 安装
 
 ```bash
-git clone https://github.com/redmaplewww/shadow-memory.git
-cd shadow-memory
+git clone https://github.com/redmaplewww/MapleMeM.git
+cd MapleMeM
 pip install -e .          # 得到 smem 命令；也可不装，用 python -m shadow_memory
 ```
 
