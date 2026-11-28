@@ -56,11 +56,12 @@ def test_strip_urls_keeps_link_label():
 
 
 def test_clean_prose_strips_markdown():
-    out = common.clean_prose("### 标题\n\n- **重点**：这是 ~~删除~~ 内容\n")
+    out = common.clean_prose("### 标题\n\n- **重点**：这是 ~~删除~~ 内容 `http.version=HTTP/1.1`\n")
     assert "#" not in out
     assert "**" not in out
     assert "~~" not in out
-    assert "标题" in out and "重点" in out
+    assert "`" not in out
+    assert "标题" in out and "重点" in out and "http.version=HTTP/1.1" in out
 
 
 def test_clean_title_strips_politeness_prefix():

@@ -143,7 +143,7 @@ def _rank_facts(facts: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
 
 
 def _pulse(store: Store, project_id: Optional[str]) -> Dict[str, Any]:
-    sessions = store.list_sessions(project_id, limit=200)
+    sessions = store.list_sessions(project_id, limit=5000)
     window = [s for s in sessions if (s.get("age_seconds") or 0) <= PULSE_WINDOW_SECONDS]
     running = [s for s in window if (s.get("age_seconds") or 0) <= RUNNING_WINDOW_SECONDS]
     return {
@@ -154,6 +154,14 @@ def _pulse(store: Store, project_id: Optional[str]) -> Dict[str, Any]:
     }
 
 
+def _split_global_and_project(
+    facts: Sequence[Dict[str, Any]],
+) -> tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    global_facts = [f for f in facts if str(f.get("scope") or "").lower() == "global"]
+    proj_facts = [f for f in facts if str(f.get("scope") or "").lower() != "global"]
+    return _rank_facts(global_facts), _rank_facts(proj_facts)
+
+
 # --- renderers ---------------------------------------------------------------
 
 def render_index(
@@ -162,10 +170,19 @@ def render_index(
     pulse: Dict[str, Any],
     *,
     budget: int = DEFAULT_INDEX_BUDGET,
+    global_facts: Optional[Sequence[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """Compose ``MEMORY.md`` honouring ``budget`` without cutting any line."""
     name = project.get("name") or project.get("root") or "project"
-    ranked = _rank_facts(facts)
+    g_in_facts, proj_ranked = _split_global_and_project(facts)
+    if global_facts is not None:
+        seen_ids = {f.get("fact_id") for f in g_in_facts}
+        merged_g = list(g_in_facts) + [
+            f for f in global_facts if f.get("fact_id") not in seen_ids
+        ]
+        global_ranked = _rank_facts(merged_g)
+    else:
+        global_ranked = g_in_facts
 
     header = [
         f"# Shadow Memory · {name}",
@@ -173,43 +190,65 @@ def render_index(
         "",
     ]
 
-    # --- Top 3: prefer short, high-priority facts so every line stays complete
-    top_pool = [f for f in ranked if len(_one_line(f.get("content") or "")) <= 200]
-    top_pool += [f for f in ranked if f not in top_pool]
+    # --- P0-1: Global constraints / project map before project Top 3
+    global_lines: List[str] = []
+    if global_ranked:
+        g_pool = [f for f in global_ranked if len(_one_line(f.get("content") or "")) <= 240]
+        g_pool += [f for f in global_ranked if f not in g_pool]
+        global_lines = ["## 全局红线"]
+        for f in g_pool[:3]:
+            global_lines.append(
+                f"- {short_id(f['fact_id'])} [{f.get('kind')}] {_one_line(f['content'])}"
+            )
+        global_lines.append("")
+
+    # --- Top 3: prefer short, high-priority project facts so every line stays complete
+    top_pool = [f for f in proj_ranked if len(_one_line(f.get("content") or "")) <= 200]
+    top_pool += [f for f in proj_ranked if f not in top_pool]
     top3 = top_pool[:3]
     top_lines = ["## 红线 · Top 3"]
     for f in top3:
         top_lines.append(f"- {short_id(f['fact_id'])} [{f.get('kind')}] {_one_line(f['content'])}")
-    if not top3:
+    if not top3 and not global_lines:
         top_lines.append("- （暂无记忆，先用 `smem write -k decision \"...\"` 记一条）")
+    elif not top3:
+        top_lines.append("- （本项目暂无专属记忆，已载入全局红线）")
     top_lines.append("")
 
-    # --- handoff
+    # --- P0-2: handoff — never pollute with an in-progress session's outcome
     handoff_lines: List[str] = []
-    handoffs = [f for f in ranked if str(f.get("kind") or "").lower() in ("handoff", "todo")]
+    handoffs = [f for f in proj_ranked if str(f.get("kind") or "").lower() in ("handoff", "todo")]
     if handoffs:
         h = handoffs[0]
         handoff_lines = ["## 最新交接", f"- {short_id(h['fact_id'])} {_one_line(h['content'])}", ""]
     else:
-        latest = (pulse["sessions"] or [None])[0]
-        if latest:
-            text = latest.get("next_steps") or latest.get("outcome") or latest.get("clean_title")
-            if text:
+        for cand in (pulse["sessions"] or []):
+            age = cand.get("age_seconds")
+            if age is None or age <= RUNNING_WINDOW_SECONDS:
+                continue
+            nxt = (cand.get("next_steps") or "").strip()
+            if nxt:
                 handoff_lines = [
                     "## 最新交接",
-                    f"- {_one_line(text)[:200]}（{latest.get('agent')} · {_ago(latest.get('age_seconds'))}前）",
+                    f"- {_one_line(nxt)[:200]}（{cand.get('agent')} · {_ago(age)}前）",
                     "",
                 ]
+                break
 
-    # --- recent sessions (3..5, titles complete)
+    # --- recent sessions (up to 5, titles complete; link to archive when > 15)
     sess_lines: List[str] = []
-    chosen = pulse["sessions"][:MAX_SESSIONS_IN_INDEX]
+    all_sessions = pulse["sessions"] or []
+    chosen = all_sessions[:MAX_SESSIONS_IN_INDEX]
     if len(chosen) >= MIN_SESSIONS_IN_INDEX:
         sess_lines = ["## 最近会话"]
         for s in chosen:
             title = s.get("clean_title") or "(未命名会话)"
             sess_lines.append(
                 f"- {_state(s.get('age_seconds'))} {title} · {s.get('agent')} · {_ago(s.get('age_seconds'))}"
+            )
+        if len(all_sessions) > MAX_SESSION_CARDS:
+            sess_lines.append(
+                f"- 共 {len(all_sessions)} 条历史会话，全量按月归档见 `sessions/index.md`"
             )
         sess_lines.append("")
 
@@ -222,6 +261,7 @@ def render_index(
 
     blocks = [
         ("header", header, True),
+        ("global", global_lines, True),
         ("top3", top_lines, True),
         ("handoff", handoff_lines, False),
         ("sessions", sess_lines, True),
@@ -327,7 +367,7 @@ def render_session_card(project: Dict[str, Any], s: Dict[str, Any]) -> str:
 
 def render_latest(project: Dict[str, Any], sessions: Sequence[Dict[str, Any]]) -> str:
     name = project.get("name") or project.get("root") or "project"
-    lines = [f"# 最近会话 · {name}", "", f"共 {len(sessions)} 条（最多保留 {MAX_SESSION_CARDS}）", ""]
+    lines = [f"# 首页会话卡片 · {name}", "", f"共 {len(sessions)} 张首页卡片（最多保留 {MAX_SESSION_CARDS}；全量按月归档见 [index.md](index.md)）", ""]
     for s in sessions:
         card = _card_name(s)
         lines.append(
@@ -340,6 +380,51 @@ def render_latest(project: Dict[str, Any], sessions: Sequence[Dict[str, Any]]) -
     return "\n".join(lines).rstrip() + "\n"
 
 
+def render_monthly_archives(
+    project: Dict[str, Any], sessions: Sequence[Dict[str, Any]]
+) -> Dict[str, str]:
+    """P0-3: bucket all sessions by YYYY-MM into ``archive/<YYYY-MM>.md`` + ``index.md``."""
+    name = project.get("name") or project.get("root") or "project"
+    by_month: Dict[str, List[Dict[str, Any]]] = {}
+    for s in sessions:
+        ts = str(s.get("updated_at") or "")
+        month = ts[:7] if len(ts) >= 7 and ts[4] == "-" else "unknown"
+        by_month.setdefault(month, []).append(s)
+
+    files: Dict[str, str] = {}
+    idx_lines = [
+        f"# 会话全量归档索引 · {name}",
+        "",
+        f"共 {len(sessions)} 条历史会话（跨 {len(by_month)} 个月份）；首页详细卡片见 [latest.md](latest.md)。",
+        "",
+    ]
+    for month in sorted(by_month.keys(), reverse=True):
+        items = by_month[month]
+        rel = f"archive/{month}.md"
+        idx_lines.append(f"- [{month}]({rel}) — {len(items)} 条会话")
+        m_lines = [f"# 会话归档 · {name} · {month}", "", f"共 {len(items)} 条会话", ""]
+        for s in items:
+            ts = str(s.get("updated_at") or "")[:16].replace("T", " ")
+            title = _one_line(s.get("clean_title") or "(未命名)")
+            m_lines.append(f"## {title}")
+            m_lines.append(f"- {s.get('agent')} · `{s.get('session_id')}` · {ts}")
+            if s.get("summary"):
+                m_lines.append(f"- 摘要：{_one_line(s['summary'])[:240]}")
+            if s.get("outcome"):
+                m_lines.append(f"- 结论：{_one_line(s['outcome'])[:240]}")
+            if s.get("next_steps"):
+                m_lines.append(f"- 未完：{_one_line(s['next_steps'])[:200]}")
+            touched = s.get("touched_files") or []
+            if touched:
+                m_lines.append("- 文件：" + ", ".join(f"`{p}`" for p in touched[:8]))
+            m_lines.append("")
+        files[rel] = "\n".join(m_lines).rstrip() + "\n"
+    if not by_month:
+        idx_lines.append("（暂无历史会话）")
+    files["index.md"] = "\n".join(idx_lines).rstrip() + "\n"
+    return files
+
+
 def _card_name(s: Dict[str, Any]) -> str:
     import hashlib
 
@@ -350,17 +435,78 @@ def _card_name(s: Dict[str, Any]) -> str:
 # --- AGENTS.md / git hygiene -------------------------------------------------
 
 
-def agents_block(project: Dict[str, Any]) -> str:
+def agents_block(
+    project: Dict[str, Any],
+    *,
+    global_facts: Optional[Sequence[Dict[str, Any]]] = None,
+    proj_facts: Optional[Sequence[Dict[str, Any]]] = None,
+    pulse: Optional[Dict[str, Any]] = None,
+    inline_payload: bool = True,
+) -> str:
+    """P3-1: inline compact memory payload directly into AGENTS.md controlled block.
+
+    Pointers become secondary ("details in .agents/...") so every host agent sees
+    global project map + project Top3 + latest handoff + recent 3 sessions on turn 0
+    without needing a hook or voluntary Read call.
+    """
     name = project.get("name") or "project"
-    return "\n".join(
-        [
-            BLOCK_START,
-            f"## Shadow Memory · {name} 的跨 Agent 影子记忆",
-            f"- 索引：`{AGENTS_DIR}/MEMORY.md`（≤{DEFAULT_INDEX_BUDGET} tokens）· 决策：`{AGENTS_DIR}/decisions.md` · 现场：`{AGENTS_DIR}/LIVE_PULSE.md`",
-            '- 写记忆：`smem write -k decision "结论"`；改口：`smem write -k decision --replace #<短ID> "新结论"`',
-            BLOCK_END,
-        ]
+    lines = [
+        BLOCK_START,
+        f"## Shadow Memory · {name} 的跨 Agent 影子记忆",
+    ]
+    if inline_payload:
+        g_ranked = _rank_facts(global_facts or [])
+        p_ranked = _rank_facts(proj_facts or [])
+        # Global project map & constraints (≤200 token budget)
+        g_used = 0
+        g_out: List[str] = []
+        for f in g_ranked[:4]:
+            line = f"- [全局 {short_id(f['fact_id'])}] {_one_line(f['content'])}"
+            cost = estimate_tokens(line) + 1
+            if g_out and g_used + cost > 200:
+                break
+            g_out.append(line)
+            g_used += cost
+        if g_out:
+            lines.append("### 全局地图与红线")
+            lines.extend(g_out)
+
+        # Current project Top3 + handoff + recent 3 sessions (≤250 token budget)
+        p_used = 0
+        p_out: List[str] = []
+        for f in p_ranked[:3]:
+            line = f"- [{f.get('kind')} {short_id(f['fact_id'])}] {_one_line(f['content'])}"
+            cost = estimate_tokens(line) + 1
+            if p_out and p_used + cost > 250:
+                break
+            p_out.append(line)
+            p_used += cost
+        handoffs = [f for f in p_ranked if str(f.get("kind") or "").lower() in ("handoff", "todo")]
+        if handoffs and handoffs[0] not in p_ranked[:3]:
+            hline = f"- [交接 {short_id(handoffs[0]['fact_id'])}] {_one_line(handoffs[0]['content'])}"
+            if p_used + estimate_tokens(hline) <= 250:
+                p_out.append(hline)
+                p_used += estimate_tokens(hline)
+        sessions = (pulse or {}).get("sessions") or []
+        for s in sessions[:3]:
+            sline = f"- [会话] {_one_line(s.get('clean_title') or '(未命名)')[:60]} ({s.get('agent')} · {_ago(s.get('age_seconds'))})"
+            cost = estimate_tokens(sline) + 1
+            if p_used + cost > 260:
+                break
+            p_out.append(sline)
+            p_used += cost
+        if p_out:
+            lines.append(f"### 本项目摘要（{name}）")
+            lines.extend(p_out)
+
+    lines.append(
+        f"- 详情索引：`{AGENTS_DIR}/MEMORY.md` · 账本：`{AGENTS_DIR}/decisions.md` · 全量历史：`{AGENTS_DIR}/sessions/index.md` · 现场：`{AGENTS_DIR}/LIVE_PULSE.md`"
     )
+    lines.append(
+        '- 写记忆：`smem write -k decision "结论"`；改口：`smem write -k decision --replace #<短ID> "新结论"`'
+    )
+    lines.append(BLOCK_END)
+    return "\n".join(lines)
 
 
 def sync_agents_md(
@@ -383,7 +529,7 @@ def sync_agents_md(
             existing = ""
 
     if _BLOCK_RX.search(existing):
-        new_text = _BLOCK_RX.sub(block, existing, count=1)
+        new_text = _BLOCK_RX.sub(lambda _m: block, existing, count=1)
     elif existing.strip():
         new_text = existing.rstrip("\n") + "\n\n" + block + "\n"
     else:
@@ -542,6 +688,7 @@ def compile_project(
     sync_agents: bool = True,
     force_agents_sync: bool = False,
     write: bool = True,
+    shadow_root: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """Rebuild every shadow file for one project."""
     proj = _resolve_project(store, project)
@@ -549,17 +696,22 @@ def compile_project(
     pid = proj.get("project_id")
     when = iso()
 
-    facts = store.search_facts(project_id=pid, status="active", limit=500)
+    # P0-1: include both project-scoped facts AND global facts
+    proj_facts = store.search_facts(project_id=pid, status="active", limit=500)
+    global_facts = store.search_facts(scope="global", status="active", limit=200)
+    seen_fids = {f.get("fact_id") for f in proj_facts}
+    all_facts = list(proj_facts) + [f for f in global_facts if f.get("fact_id") not in seen_fids]
     pulse = _pulse(store, pid)
 
-    index = render_index(proj, facts, pulse, budget=budget)
-    decisions = render_decisions(proj, facts, when)
+    index = render_index(proj, proj_facts, pulse, budget=budget, global_facts=global_facts)
+    decisions = render_decisions(proj, all_facts, when)
     live = render_live_pulse(proj, pulse, when)
 
-    out_dir = root / AGENTS_DIR
+    out_dir = Path(shadow_root) if shadow_root is not None else (root / AGENTS_DIR)
     sessions_dir = out_dir / "sessions"
 
     written: List[str] = []
+    archive_count = 0
     if write:
         if _write_if_changed(out_dir / "MEMORY.md", index["text"]):
             written.append(str(out_dir / "MEMORY.md"))
@@ -576,21 +728,33 @@ def compile_project(
         if _write_if_changed(sessions_dir / "latest.md", render_latest(proj, cards)):
             written.append(str(sessions_dir / "latest.md"))
 
+        # P0-3: monthly archive of ALL sessions + index.md
+        archives = render_monthly_archives(proj, pulse["sessions"])
+        for rel, body in archives.items():
+            ap = sessions_dir / rel
+            if _write_if_changed(ap, body):
+                written.append(str(ap))
+        archive_count = len(pulse["sessions"])
+
     agents_result = {"updated": False, "deferred": False, "path": str(root / "AGENTS.md")}
     if sync_agents:
         active_age = store.latest_session_update_seconds(pid)
         defer = (not force_agents_sync) and active_age <= ACTIVE_WINDOW_SECONDS
-        agents_result = sync_agents_md(root, agents_block(proj), defer=defer)
+        blk = agents_block(proj, global_facts=global_facts, proj_facts=proj_facts, pulse=pulse)
+        agents_result = sync_agents_md(root, blk, defer=defer)
 
-    if write:
+    if write and shadow_root is None:
         ensure_git_exclude(root)
 
     return {
         "project_id": pid,
         "project": proj.get("name"),
         "root": str(root),
-        "facts": len(facts),
+        "facts": len(all_facts),
+        "project_facts": len(proj_facts),
+        "global_facts": len(global_facts),
         "sessions": len(pulse["sessions"]),
+        "archived_sessions": archive_count,
         "est_tokens": index["est_tokens"],
         "budget": budget,
         "agents_md_deferred": bool(agents_result.get("deferred")),
@@ -601,6 +765,7 @@ def compile_project(
             "decisions": str(out_dir / "decisions.md"),
             "live_pulse": str(out_dir / "LIVE_PULSE.md"),
             "sessions": str(sessions_dir),
+            "sessions_index": str(sessions_dir / "index.md"),
         },
     }
 

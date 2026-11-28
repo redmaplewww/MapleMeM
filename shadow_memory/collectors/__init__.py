@@ -7,18 +7,65 @@ broken transcript directory cannot stop a sync.
 
 from __future__ import annotations
 
+import time
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 from . import claude_code, codex, common, zcode
 
-__all__ = ["collect_all", "common", "claude_code", "codex", "zcode"]
+__all__ = ["collect_all", "recent_sessions", "common", "claude_code", "codex", "zcode"]
 
 COLLECTORS = (
     ("claude-code", claude_code.collect),
     ("codex", codex.collect),
     ("zcode", zcode.collect),
 )
+
+
+def recent_sessions(
+    *,
+    home: Optional[Path] = None,
+    minutes: int = 15,
+    limit: int = 50,
+) -> List[Dict[str, Any]]:
+    """Sessions updated in the last ``minutes``, newest first, all agents.
+
+    This is the "which conversation is running right now?" primitive used to
+    attribute a bare ``smem write`` back to an agent session.  ``home`` mirrors
+    :func:`collect_all`: it is the parent of the dot-directories, so tests can
+    point at a tmp tree instead of the real user profile.
+    """
+    since = time.time() - max(1, int(minutes)) * 60
+    base = Path(home) if home else None
+    if base is None:
+        probes = (
+            lambda: claude_code.recent_sessions(since_epoch=since, limit=limit),
+            lambda: codex.recent_sessions(since_epoch=since, limit=limit),
+            lambda: zcode.recent_sessions(since_epoch=since, limit=limit),
+        )
+    else:
+        probes = (
+            lambda: claude_code.recent_sessions(
+                base / ".claude" / "projects", since_epoch=since, limit=limit
+            ),
+            lambda: codex.recent_sessions(
+                base / ".codex" / "sessions", since_epoch=since, limit=limit
+            ),
+            lambda: zcode.recent_sessions(
+                base / ".zcode" / "cli" / "db" / "db.sqlite",
+                since_epoch=since,
+                limit=limit,
+            ),
+        )
+
+    out: List[Dict[str, Any]] = []
+    for probe in probes:
+        try:
+            out.extend(probe())
+        except Exception:  # pragma: no cover - one broken source never breaks writes
+            continue
+    out.sort(key=lambda s: float(s.get("epoch") or 0), reverse=True)
+    return out[:limit]
 
 
 def collect_all(store, *, home: Optional[Path] = None, limit: int = 400) -> Dict[str, Any]:

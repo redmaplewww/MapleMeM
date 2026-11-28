@@ -143,7 +143,7 @@ def apply_init(
         block = block_text()
 
         if _BLOCK_RX.search(existing):
-            new_text = _BLOCK_RX.sub(block, existing, count=1)
+            new_text = _BLOCK_RX.sub(lambda _m: block, existing, count=1)
         elif existing.strip():
             new_text = existing.rstrip("\n") + "\n\n" + block + "\n"
         else:

@@ -54,10 +54,16 @@ def strip_urls(text: str) -> str:
 
 
 def clean_prose(text: str, *, keep_lines: bool = False) -> str:
-    """Strip markdown/urls/code and collapse whitespace."""
+    """Strip fenced code/markdown/urls while unwrapping short inline code tokens."""
     if not text:
         return ""
-    out = strip_code(text)
+    out = _CODE_FENCE_RX.sub(" ", text)
+    # Unwrap short inline backtick tokens (filenames, flags, identifiers) so
+    # session summaries never lose technical facts like `HTTP/1.1` or `app.py`.
+    out = _INLINE_CODE_RX.sub(
+        lambda m: m.group(0)[1:-1] if len(m.group(0)) <= 80 else " ",
+        out,
+    )
     out = strip_urls(out)
     out = _HTML_TAG_RX.sub(" ", out)
     out = _MD_EMPH_RX.sub(r"\2", out)
@@ -127,7 +133,7 @@ def extract_next_steps(text: str, max_chars: int = 240) -> str:
     if not text:
         return ""
     found: List[str] = []
-    for m in _NEXT_STEP_RX.finditer(strip_code(text)):
+    for m in _NEXT_STEP_RX.finditer(_CODE_FENCE_RX.sub(" ", text)):
         line = clean_prose(m.group(1))
         line = line.strip(" -:：")
         if line:
@@ -332,7 +338,7 @@ def extract_digest(
     assistants = [m["text"] for m in msgs if m["role"] == "assistant"]
     last_assistant = assistants[-1] if assistants else ""
 
-    outcome = first_sentences(strip_code(last_assistant), 400)
+    outcome = first_sentences(last_assistant, 400)
     if not outcome and assistants:
         outcome = first_sentences(assistants[-2] if len(assistants) > 1 else assistants[-1], 400)
 

@@ -230,6 +230,113 @@ def test_cards_capped_at_15(store, proj):
     assert len(cards) == C.MAX_SESSION_CARDS
 
 
+def test_p0_1_global_facts_rendered_before_project_top3(store, proj):
+    g = store.write_fact(
+        content="全局铁律：绝不把明文密钥写入同步盘",
+        project_id=None,
+        scope="global",
+        kind="constraint",
+    )
+    p = store.write_fact(
+        content="项目约定：使用 SQLite WAL",
+        project_id=proj["project_id"],
+        scope="project",
+        kind="decision",
+    )
+    out = C.compile_project(store, proj)
+    mem_text = Path(out["files"]["memory"]).read_text(encoding="utf-8")
+    assert "## 全局红线" in mem_text
+    assert "#" + g["fact_id"][:6] in mem_text
+    assert "#" + p["fact_id"][:6] in mem_text
+    assert mem_text.index("## 全局红线") < mem_text.index("## 红线 · Top 3")
+
+
+def test_p0_2_running_session_never_pollutes_handoff_and_only_next_steps_used(store, proj):
+    from datetime import timedelta
+    from shadow_memory.store import iso, utcnow
+
+    # A running session (10 seconds ago) with an outcome/next_steps must NOT pollute handoff
+    store.upsert_session_digest(
+        agent="zcode",
+        session_id="running-now",
+        project_id=proj["project_id"],
+        cwd=proj["root"],
+        clean_title="正在进行中的会话",
+        summary="刚开始读交接包",
+        outcome="我先读交接包，再定位 MapleMeM",
+        next_steps="运行中不应该进交接",
+        updated_at=iso(utcnow() - timedelta(seconds=10)),
+    )
+    # An older finished session with only outcome (no next_steps) also must NOT pollute handoff
+    store.upsert_session_digest(
+        agent="codex",
+        session_id="finished-no-next",
+        project_id=proj["project_id"],
+        cwd=proj["root"],
+        clean_title="已完成但无未完事项",
+        summary="修完了",
+        outcome="已经全部修完",
+        next_steps="",
+        updated_at=iso(utcnow() - timedelta(seconds=600)),
+    )
+    out = C.compile_project(store, proj)
+    mem_text = Path(out["files"]["memory"]).read_text(encoding="utf-8")
+    assert "## 最新交接" not in mem_text
+    assert "我先读交接包" not in mem_text
+    assert "已经全部修完" not in mem_text
+
+    # An older finished session WITH next_steps IS eligible as fallback
+    store.upsert_session_digest(
+        agent="codex",
+        session_id="finished-with-next",
+        project_id=proj["project_id"],
+        cwd=proj["root"],
+        clean_title="带未完事项的旧会话",
+        summary="完成了前半段",
+        outcome="前端还没接",
+        next_steps="下一步补齐前端表格联动",
+        updated_at=iso(utcnow() - timedelta(seconds=500)),
+    )
+    out2 = C.compile_project(store, proj)
+    mem_text2 = Path(out2["files"]["memory"]).read_text(encoding="utf-8")
+    assert "## 最新交接" in mem_text2
+    assert "下一步补齐前端表格联动" in mem_text2
+
+
+def test_p0_3_monthly_archive_holds_all_sessions_while_index_stays_bounded(store, proj):
+    for i in range(40):
+        _session(store, proj, "zcode", f"arch-{i}", f"历史归档任务{i}", 600 + i * 3600)
+    out = C.compile_project(store, proj)
+    assert out["est_tokens"] <= C.DEFAULT_INDEX_BUDGET * 1.35
+    sessions_dir = Path(out["files"]["sessions"])
+    idx = (sessions_dir / "index.md").read_text(encoding="utf-8")
+    assert "共 40 条历史会话" in idx
+    archive_files = list((sessions_dir / "archive").glob("*.md"))
+    assert archive_files
+    combined = "\n".join(f.read_text(encoding="utf-8") for f in archive_files)
+    assert "历史归档任务0" in combined and "历史归档任务39" in combined
+
+
+def test_p3_1_agents_md_inlines_compact_payload(store, proj):
+    g = store.write_fact(
+        content="项目地图：OrderLab 在 D:/OrderLab",
+        project_id=None,
+        scope="global",
+        kind="fact",
+    )
+    p = store.write_fact(
+        content="金额必须用 Decimal",
+        project_id=proj["project_id"],
+        scope="project",
+        kind="constraint",
+    )
+    C.compile_project(store, proj, force_agents_sync=True)
+    text = (Path(proj["root"]) / "AGENTS.md").read_text(encoding="utf-8")
+    assert "项目地图：OrderLab" in text
+    assert "金额必须用 Decimal" in text
+    assert "#" + g["fact_id"][:6] in text and "#" + p["fact_id"][:6] in text
+
+
 # --- caching safety ----------------------------------------------------------
 
 

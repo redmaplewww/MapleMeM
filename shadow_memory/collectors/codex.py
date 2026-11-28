@@ -10,9 +10,11 @@ Codex writes two record shapes we care about:
 from __future__ import annotations
 
 import os
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from ..store import iso
 from . import common
 
 AGENT = "codex"
@@ -66,6 +68,62 @@ def _parse_file(path: Path) -> Dict[str, Any]:
             cwd = obj["cwd"]
 
     return {"cwd": cwd, "session_id": session_id, "messages": messages, "title_hint": title_hint}
+
+
+def _peek_meta(path: Path, default_sid: str, *, max_lines: int = 50) -> Dict[str, str]:
+    cwd, sid = "", default_sid
+    seen = 0
+    for obj in common.iter_jsonl(path):
+        seen += 1
+        payload = obj.get("payload") if isinstance(obj.get("payload"), dict) else {}
+        if obj.get("type") == "session_meta":
+            cwd = str(payload.get("cwd") or obj.get("cwd") or cwd)
+            sid = str(payload.get("id") or obj.get("id") or sid)
+            break
+        if obj.get("cwd") and not cwd:
+            cwd = str(obj["cwd"])
+        if seen >= max_lines:
+            break
+    return {"cwd": cwd, "session_id": sid}
+
+
+def recent_sessions(
+    base: Optional[Path] = None,
+    *,
+    since_epoch: float,
+    limit: int = 50,
+) -> List[Dict[str, Any]]:
+    """Rollout files written at/after ``since_epoch`` (newest first)."""
+    root = Path(base) if base else default_base()
+    if not root.exists():
+        return []
+    files: List[tuple] = []
+    for dirpath, _dirs, names in os.walk(root):
+        for name in names:
+            if not name.endswith(".jsonl"):
+                continue
+            path = Path(dirpath) / name
+            try:
+                mtime = path.stat().st_mtime
+            except OSError:
+                continue
+            if mtime >= since_epoch:
+                files.append((mtime, path))
+    files.sort(key=lambda item: item[0], reverse=True)
+
+    out: List[Dict[str, Any]] = []
+    for mtime, path in files[:limit]:
+        meta = _peek_meta(path, path.stem)
+        out.append(
+            {
+                "agent": AGENT,
+                "session_id": meta["session_id"],
+                "cwd": meta["cwd"],
+                "updated_at": iso(datetime.fromtimestamp(mtime, tz=timezone.utc)),
+                "epoch": mtime,
+            }
+        )
+    return out
 
 
 def collect(store, home: Optional[Path] = None, *, limit: int = 400) -> Dict[str, Any]:

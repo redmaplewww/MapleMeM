@@ -240,11 +240,32 @@ def test_backup_names_are_unique_within_same_second(store, home):
     assert Path(first).exists() and Path(second).exists()
 
 
-def test_init_does_not_write_outside_home(store, home):
-    """Guards the hard requirement: never touch the real user config."""
+def test_init_does_not_write_outside_home(store, home, tmp_path):
+    """Only the given home may be touched; the real user home is never read.
+
+    The assertion is scoped to ``tmp_path`` on purpose: the earlier version
+    inspected the real ``~/.claude/CLAUDE.md`` and therefore failed on a machine
+    where shadow-memory was already installed.
+    """
+    project_dir = tmp_path / "proj"
+    project_dir.mkdir()
+    (project_dir / "CLAUDE.md").write_text("# 项目自有文件\n", encoding="utf-8")
+    outside_before = {
+        p: p.read_text(encoding="utf-8")
+        for p in tmp_path.rglob("*.md")
+        if home not in p.parents
+    }
+
     onboard.apply_init(dry_run=False, home=home)
-    real = Path.home() / ".claude" / "CLAUDE.md"
-    # our fake home lives under tmp_path; the real file must be untouched by us
-    assert str(home) != str(Path.home())
-    if real.exists():
-        assert onboard.MARKER_START not in real.read_text(encoding="utf-8", errors="replace")
+
+    # nothing outside the fake home changed
+    for path, content in outside_before.items():
+        assert path.read_text(encoding="utf-8") == content
+    # ... and every file carrying our marker lives under the fake home
+    marked = [
+        p
+        for p in tmp_path.rglob("*.md")
+        if onboard.MARKER_START in p.read_text(encoding="utf-8", errors="replace")
+    ]
+    assert marked
+    assert all(home in p.parents for p in marked)

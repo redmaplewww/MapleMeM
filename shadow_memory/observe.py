@@ -18,14 +18,35 @@ Metrics
   contains those paths verbatim, which would otherwise pin the trigger rate at
   100% forever.
 * ``trigger_write``  — the session used ``.agents/inbox.jsonl`` or ``smem write``.
-* ``cited_fact``     — the assistant reply quoted a ``#abc123`` short id.
+* ``cited_fact``     — *after* reading a shadow file the session quoted a fact
+  that already existed at that moment: its short id (6 hex), full id, or a
+  verbatim ≥12-character fragment of an active fact.  Strict on purpose — a
+  pre-install session cannot cite a fact created after it, and a bare
+  ``#abc123`` that matches no fact is not a citation.
 * ``user_correction``— a later user turn carries a correction signal
   (``记错`` / ``不是这个`` / ``搞混`` / ``已经改了`` / ``别用旧`` / ``用错`` ...);
-  only counted when it follows the first read/cite, which makes
-  ``proxy_precision`` a cheap stand-in for human review.
+  only counted when it follows the first read/cite.  ``no_correction_rate`` is
+  named for what it measures (no correction wording), not accuracy.
 * ``cache_hit_rate`` — ``cache_read / (input + cache_read + cache_creation)``
   from the ZCode ``model_usage`` table (Claude / Codex usage blocks are read the
   same way), so a static prefix injection can be checked for regressions.
+
+Attribution
+-----------
+Reads/writes are bucketed by **when they happened** (``read_at`` / ``write_at``),
+not by when the session started, so a long conversation that crosses midnight or
+crosses the install boundary is not credited to the wrong day/period.  A session
+that started before the cutoff but touched memory afterwards is reported as
+``carry_over``: its session count stays in the baseline, its trigger moves to
+the active period.
+
+Exclusions
+----------
+Test/development sessions (cwd under a system temp dir, or a path component
+containing ``eval`` / ``smoke`` / ``blind``) inflate the trigger rate badly.
+They are **never deleted**: rows get ``excluded=1`` plus a reason and are hidden
+from the default report.  ``smem observe run --include-excluded`` shows the raw
+view.
 
 Everything is standard library only and every source is opened read-only.
 """
@@ -36,9 +57,10 @@ import json
 import os
 import re
 import sqlite3
+import tempfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 from .collectors import common
 from .store import Store, iso, parse_iso, project_id_for, resolve_home
@@ -46,6 +68,13 @@ from .store import Store, iso, parse_iso, project_id_for, resolve_home
 WINDOW_DAYS_DEFAULT = 7
 CONFIG_CUTOFF = "baseline_cutoff_iso"
 CONFIG_WINDOW = "window_days"
+CONFIG_EXCLUDE_SESSIONS = "exclude_session_ids"
+CONFIG_EXCLUDE_CWD_PREFIXES = "exclude_cwd_prefixes"
+CONFIG_EXCLUDE_CWD_KEYWORDS = "exclude_cwd_keywords"
+CONFIG_EXCLUDE_TEMP_DIRS = "exclude_temp_dirs"
+
+DEFAULT_EXCLUDE_KEYWORDS = ("eval", "smoke", "blind")
+CITE_FRAGMENT_MIN_CHARS = 12
 
 BASELINE = "baseline"
 ACTIVE = "active"
@@ -59,10 +88,17 @@ READ_MARKERS = (
     ".agents/live_pulse.md",
     ".agents/sessions/",
 )
+INJECTION_MARKERS = (
+    "<!-- shadow-memory-index:start -->",
+    "<!-- shadow-memory:start -->",
+    "### 全局地图与红线",
+    "### 本项目摘要",
+)
 WRITE_MARKERS = (".agents/inbox.jsonl",)
 
 WRITE_CMD_RX = re.compile(r"\bsmem\s+write\b", re.IGNORECASE)
 SHORT_ID_RX = re.compile(r"#[0-9a-f]{6}\b", re.IGNORECASE)
+FULL_ID_RX = re.compile(r"(?<![0-9a-z])[0-9a-f]{16}(?![0-9a-z])", re.IGNORECASE)
 CORRECTION_RX = re.compile(
     r"记错|不是这个|搞混|已经改了|不是旧的|别用旧|用错|拿错"
 )
@@ -73,6 +109,8 @@ AUDIT_LABELS = ("correct", "wrong", "na")
 MAX_PARTS_PER_SESSION = 6000
 MAX_PART_CHARS = 8000
 MAX_JSONL_FILES = 2000
+MAX_CITE_FACT_CHARS = 4000
+MAX_CITE_FACTS = 20000
 
 
 # --- small helpers -----------------------------------------------------------
@@ -129,44 +167,336 @@ def _truncate(text: str) -> str:
     return text[:half] + "\n…\n" + text[-half:]
 
 
+# --- exclusions --------------------------------------------------------------
+#
+# Rows are never deleted; they are tagged ``excluded=1`` with a reason.  The
+# registry lives in ``observe_config`` so a rule survives a process restart and
+# a re-scan recomputes the same verdict for every stored row.
+
+
+def _json_list(raw: Any) -> List[str]:
+    if isinstance(raw, list):
+        return [str(x) for x in raw if str(x)]
+    if not raw:
+        return []
+    try:
+        obj = json.loads(raw)
+    except (ValueError, TypeError):
+        return []
+    return [str(x) for x in obj if str(x)] if isinstance(obj, list) else []
+
+
+def _norm_path(value: Optional[str]) -> str:
+    if not value:
+        return ""
+    try:
+        return os.path.normcase(os.path.abspath(str(value)))
+    except (TypeError, ValueError):  # pragma: no cover - defensive
+        return os.path.normcase(str(value))
+
+
+def _temp_dirs() -> Set[str]:
+    dirs: Set[str] = set()
+    for cand in (
+        tempfile.gettempdir(),
+        "/tmp",
+        "/var/tmp",
+        os.environ.get("TMPDIR"),
+        os.environ.get("TEMP"),
+        os.environ.get("TMP"),
+    ):
+        if not cand:
+            continue
+        try:
+            dirs.add(os.path.normcase(os.path.realpath(cand)))
+        except OSError:  # pragma: no cover - defensive
+            dirs.add(os.path.normcase(os.path.abspath(cand)))
+    return dirs
+
+
+def exclusion_rules(store: Store) -> Dict[str, Any]:
+    """Current exclusion configuration (defaults applied)."""
+    cfg = store.observe_config()
+    raw_keywords = cfg.get(CONFIG_EXCLUDE_CWD_KEYWORDS)
+    return {
+        "session_ids": _json_list(cfg.get(CONFIG_EXCLUDE_SESSIONS)),
+        "cwd_prefixes": _json_list(cfg.get(CONFIG_EXCLUDE_CWD_PREFIXES)),
+        "cwd_keywords": (
+            list(DEFAULT_EXCLUDE_KEYWORDS)
+            if raw_keywords is None
+            else _json_list(raw_keywords)
+        ),
+        "temp_dirs": str(cfg.get(CONFIG_EXCLUDE_TEMP_DIRS, "1")).strip().lower()
+        not in ("0", "false", "no", "off"),
+    }
+
+
+def exclusion_reason(
+    *,
+    cwd: Optional[str],
+    session_id: Optional[str] = None,
+    rules: Optional[Dict[str, Any]] = None,
+) -> str:
+    """Return ``""`` when counted, otherwise a short machine-readable reason."""
+    rules = rules or {}
+    if session_id and str(session_id) in (rules.get("session_ids") or []):
+        return "session"
+    norm = _norm_path(cwd)
+    if not norm:
+        return ""
+
+    sep = os.sep
+    for prefix in rules.get("cwd_prefixes") or []:
+        np = _norm_path(prefix)
+        if np and (norm == np or norm.startswith(np.rstrip(sep) + sep)):
+            return f"cwd-prefix:{prefix}"
+
+    parts = [p for p in re.split(r"[\\/]+", norm) if p]
+    for keyword in rules.get("cwd_keywords") or []:
+        kw = str(keyword).lower()
+        if kw and any(kw in part.lower() for part in parts):
+            return f"cwd-keyword:{kw}"
+
+    if rules.get("temp_dirs"):
+        for tmp in _temp_dirs():
+            if norm == tmp or norm.startswith(tmp.rstrip(sep) + sep):
+                return f"temp:{tmp}"
+    return ""
+
+
+def save_exclusion_rules(
+    store: Store,
+    *,
+    session_ids: Sequence[str],
+    cwd_prefixes: Sequence[str],
+    cwd_keywords: Optional[Sequence[str]] = None,
+    temp_dirs: Optional[bool] = None,
+) -> Dict[str, Any]:
+    values: Dict[str, Any] = {
+        CONFIG_EXCLUDE_SESSIONS: json.dumps(sorted(set(session_ids)), ensure_ascii=False),
+        CONFIG_EXCLUDE_CWD_PREFIXES: json.dumps(
+            sorted(set(cwd_prefixes)), ensure_ascii=False
+        ),
+    }
+    if cwd_keywords is not None:
+        values[CONFIG_EXCLUDE_CWD_KEYWORDS] = json.dumps(
+            sorted(set(cwd_keywords)), ensure_ascii=False
+        )
+    if temp_dirs is not None:
+        values[CONFIG_EXCLUDE_TEMP_DIRS] = "1" if temp_dirs else "0"
+    store.observe_set_config(**values)
+    return exclusion_rules(store)
+
+
+def add_exclusions(
+    store: Store,
+    *,
+    session_ids: Sequence[str] = (),
+    cwd_prefixes: Sequence[str] = (),
+) -> Dict[str, Any]:
+    """Register ids/prefixes and immediately re-tag every stored event."""
+    rules = exclusion_rules(store)
+    merged_sessions = list(rules["session_ids"]) + [
+        str(s) for s in session_ids if str(s).strip()
+    ]
+    merged_prefixes = list(rules["cwd_prefixes"]) + [
+        str(p) for p in cwd_prefixes if str(p).strip()
+    ]
+    save_exclusion_rules(
+        store,
+        session_ids=merged_sessions,
+        cwd_prefixes=merged_prefixes,
+    )
+    changed = reapply_exclusions(store)
+    return {"rules": exclusion_rules(store), "changed": changed}
+
+
+def clear_exclusions(store: Store) -> Dict[str, Any]:
+    """Drop the *registered* ids/prefixes; default temp/keyword rules stay."""
+    save_exclusion_rules(store, session_ids=(), cwd_prefixes=())
+    changed = reapply_exclusions(store)
+    return {"rules": exclusion_rules(store), "changed": changed}
+
+
+def reapply_exclusions(store: Store) -> int:
+    """Recompute ``excluded`` / ``exclude_reason`` for every stored event."""
+    rules = exclusion_rules(store)
+    changed = 0
+    for event in store.observe_events(limit=1_000_000):
+        reason = exclusion_reason(
+            cwd=event.get("cwd"),
+            session_id=event.get("session_id"),
+            rules=rules,
+        )
+        if int(event.get("excluded") or 0) != (1 if reason else 0) or (
+            event.get("exclude_reason") or ""
+        ) != reason:
+            changed += store.observe_set_excluded(event["event_key"], bool(reason), reason)
+    return changed
+
+
+# --- citation index ----------------------------------------------------------
+
+
+def _cite_norm(text: str) -> str:
+    return re.sub(r"\s+", " ", text or "")
+
+
+def _cite_shingles(text: str) -> Set[str]:
+    norm = _cite_norm(text)
+    if len(norm) < CITE_FRAGMENT_MIN_CHARS:
+        return set()
+    size = CITE_FRAGMENT_MIN_CHARS
+    return {norm[i : i + size] for i in range(len(norm) - size + 1)}
+
+
+class _CitationIndex:
+    """Facts that could legitimately be cited, with their creation moment.
+
+    A citation only counts when the fact already existed at the message time,
+    which makes every pre-install session automatically score 0.
+    """
+
+    __slots__ = ("short", "full", "shingles")
+
+    def __init__(self, facts: Sequence[Dict[str, Any]]) -> None:
+        self.short: Dict[str, datetime] = {}
+        self.full: Dict[str, datetime] = {}
+        self.shingles: Dict[str, datetime] = {}
+        for fact in list(facts)[:MAX_CITE_FACTS]:
+            created = _aware(parse_iso(str(fact.get("created_at") or "")))
+            if created is None:
+                continue
+            fid = str(fact.get("fact_id") or "").lower()
+            if not fid:
+                continue
+            self._remember(self.full, fid, created)
+            self._remember(self.short, fid[:6], created)
+            if str(fact.get("status") or "") != "active":
+                continue
+            content = str(fact.get("content") or "")[:MAX_CITE_FACT_CHARS]
+            for shingle in _cite_shingles(content):
+                self._remember(self.shingles, shingle, created)
+
+    @staticmethod
+    def _remember(mapping: Dict[str, datetime], key: str, created: datetime) -> None:
+        old = mapping.get(key)
+        if old is None or created < old:
+            mapping[key] = created
+
+    def matches(self, text: str, at: Optional[str]) -> bool:
+        moment = _aware(parse_iso(at or ""))
+        if not text or moment is None:
+            return False
+        for match in SHORT_ID_RX.finditer(text):
+            created = self.short.get(match.group(0)[1:].lower())
+            if created is not None and created <= moment:
+                return True
+        for match in FULL_ID_RX.finditer(text):
+            created = self.full.get(match.group(0).lower())
+            if created is not None and created <= moment:
+                return True
+        norm = _cite_norm(text)
+        size = CITE_FRAGMENT_MIN_CHARS
+        for i in range(max(0, len(norm) - size + 1)):
+            created = self.shingles.get(norm[i : i + size])
+            if created is not None and created <= moment:
+                return True
+        return False
+
+
 class _Probe:
     """Accumulate trigger signals per session without retaining the transcript.
 
     Only one small integer per conversation row is stored, which keeps memory
     flat even for 100k-row sessions while still preserving ordering for the
-    "correction came after the trigger" rule.
+    "correction came after the trigger" and "citation came after the read"
+    rules.  Each part carries its own timestamp so a long session can be
+    attributed to the right day.
     """
 
-    __slots__ = ("flags", "read_files")
+    __slots__ = (
+        "flags",
+        "read_files",
+        "read_at",
+        "write_at",
+        "last_at",
+        "days",
+        "_read_seen",
+        "_injected_seen",
+        "_cite",
+        "_fallback_ts",
+    )
 
     READ = 1
     WRITE = 2
     CITE = 4
     CORRECT = 8
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        cite: Optional[_CitationIndex] = None,
+        *,
+        fallback_ts: str = "",
+    ) -> None:
         self.flags: List[int] = []
         self.read_files: List[str] = []
+        self.read_at = ""
+        self.write_at = ""
+        self.last_at = ""
+        self.days: Set[str] = set()
+        self._read_seen = False
+        self._injected_seen = False
+        self._cite = cite
+        self._fallback_ts = fallback_ts
 
     # -- ingestion ----------------------------------------------------------
 
-    def tool(self, text: str) -> None:
-        self.flags.append(self._scan(text, allow_cite=False))
+    def tool(self, text: str, ts: str = "") -> None:
+        self._feed(text, ts, allow_cite=False)
 
-    def thought(self, text: str) -> None:
+    def thought(self, text: str, ts: str = "") -> None:
         # reasoning can reveal a read, but never counts as a citation
-        self.flags.append(self._scan(text, allow_cite=False))
+        self._feed(text, ts, allow_cite=False)
 
-    def assistant(self, text: str) -> None:
-        self.flags.append(self._scan(text, allow_cite=True))
+    def assistant(self, text: str, ts: str = "") -> None:
+        self._feed(text, ts, allow_cite=True)
 
-    def user(self, text: str, *, synthetic: bool = False) -> None:
+    def user(self, text: str, ts: str = "", *, synthetic: bool = False) -> None:
+        self._touch(ts)
+        if text:
+            low = text.lower()
+            if any(m in low for m in INJECTION_MARKERS):
+                self._injected_seen = True
         if synthetic or not text:
             self.flags.append(0)
             return
         self.flags.append(self.CORRECT if CORRECTION_RX.search(text) else 0)
 
-    def _scan(self, text: str, *, allow_cite: bool) -> int:
+    def _feed(self, text: str, ts: str, *, allow_cite: bool) -> None:
+        self._touch(ts)
+        flag = self._markers(text)
+        if flag & self.READ:
+            self._read_seen = True
+            if not self.read_at:
+                self.read_at = ts or ""
+        if flag & self.WRITE and not self.write_at:
+            self.write_at = ts or ""
+        if allow_cite and (self._read_seen or self._injected_seen) and self._cite is not None:
+            if self._cite.matches(text, ts or self._fallback_ts):
+                flag |= self.CITE
+        self.flags.append(flag)
+
+    def _touch(self, ts: str) -> None:
+        if not ts:
+            return
+        if ts > self.last_at:
+            self.last_at = ts
+        day = ts[:10]
+        if len(day) == 10:
+            self.days.add(day)
+
+    def _markers(self, text: str) -> int:
         if not text:
             return 0
         text = _truncate(text)
@@ -179,25 +509,33 @@ class _Probe:
                     self.read_files.append(marker)
         if any(m in low for m in WRITE_MARKERS) or WRITE_CMD_RX.search(text):
             bit |= self.WRITE
-        if allow_cite and SHORT_ID_RX.search(text):
-            bit |= self.CITE
         return bit
 
     # -- result -------------------------------------------------------------
 
     def result(self) -> Dict[str, Any]:
         first_trigger = next(
-            (i for i, f in enumerate(self.flags) if f & (self.READ | self.CITE)), None
+            (
+                i
+                for i, f in enumerate(self.flags)
+                if f & (self.READ | self.CITE)
+            ),
+            None,
         )
         correction = False
         if first_trigger is not None:
             correction = any(f & self.CORRECT for f in self.flags[first_trigger + 1 :])
         return {
             "triggered_read": any(f & self.READ for f in self.flags),
+            "injected": bool(self._injected_seen),
             "read_files": list(self.read_files),
             "triggered_write": any(f & self.WRITE for f in self.flags),
             "cited_fact": any(f & self.CITE for f in self.flags),
             "user_correction": correction,
+            "read_at": self.read_at,
+            "write_at": self.write_at,
+            "last_at": self.last_at,
+            "active_days": sorted(self.days),
         }
 
 
@@ -283,20 +621,28 @@ def _build_event(
     session_id: str,
     cwd: str,
     started_at: str,
+    updated_at: str = "",
     cutoff: datetime,
     window_days: int,
     probe: _Probe,
     cache: _CacheMeter,
+    keep_outside_window: bool = False,
 ) -> Optional[Dict[str, Any]]:
     start = _aware(parse_iso(started_at))
     if start is None:
         return None
-    if start < cutoff - timedelta(days=window_days):
-        return None
-    if start > cutoff + timedelta(days=window_days):
-        return None
+    if not keep_outside_window:
+        if start < cutoff - timedelta(days=window_days):
+            return None
+        if start > cutoff + timedelta(days=window_days):
+            return None
     period = BASELINE if start < cutoff else ACTIVE
     signals = probe.result()
+    fallback = updated_at or started_at
+    read_at = signals["read_at"] or (fallback if signals["triggered_read"] else "")
+    write_at = signals["write_at"] or (fallback if signals["triggered_write"] else "")
+    last_at = signals["last_at"] or fallback
+    days = signals["active_days"] or ([started_at[:10]] if started_at[:10] else [])
     return {
         "event_key": f"{agent}:{session_id}",
         "agent": agent,
@@ -307,6 +653,10 @@ def _build_event(
         "started_at": started_at,
         "day": started_at[:10],
         **signals,
+        "read_at": read_at,
+        "write_at": write_at,
+        "last_at": last_at,
+        "active_days": days,
         "cache_hit_rate": cache.rate(),
     }
 
@@ -331,7 +681,7 @@ def _connect_ro(path: Path) -> Optional[sqlite3.Connection]:
 
 def _zcode_transcript(conn: sqlite3.Connection, session_id: str, probe: _Probe) -> None:
     rows = conn.execute(
-        "SELECT m.data AS mdata, p.data AS pdata "
+        "SELECT m.data AS mdata, m.time_created AS mts, p.data AS pdata "
         "FROM message m LEFT JOIN part p ON p.message_id = m.id "
         "WHERE m.session_id = ? ORDER BY m.sequence, p.sequence LIMIT ?",
         (session_id, MAX_PARTS_PER_SESSION),
@@ -343,22 +693,23 @@ def _zcode_transcript(conn: sqlite3.Connection, session_id: str, probe: _Probe) 
         part = _load_json(row["pdata"]) if row["pdata"] else {}
         if not part:
             continue
+        ts = _ms_to_iso(row["mts"])
         ptype = part.get("type")
         if ptype == "tool":
             probe.tool(
-                json.dumps(part.get("state") or part, ensure_ascii=False)
+                json.dumps(part.get("state") or part, ensure_ascii=False), ts
             )
         elif ptype in ("text", "input_text", "output_text"):
             text = part.get("text") or ""
             if role == "assistant":
                 if part.get("synthetic"):
-                    probe.thought(text)
+                    probe.thought(text, ts)
                 else:
-                    probe.assistant(text)
+                    probe.assistant(text, ts)
             elif role == "user":
-                probe.user(text, synthetic=synthetic or bool(part.get("synthetic")))
+                probe.user(text, ts, synthetic=synthetic or bool(part.get("synthetic")))
         elif ptype in ("reasoning", "reasoning_text", "summary"):
-            probe.thought(part.get("text") or "")
+            probe.thought(part.get("text") or "", ts)
 
 
 def _zcode_cache(conn: sqlite3.Connection, session_id: str, meter: _CacheMeter) -> None:
@@ -380,6 +731,9 @@ def _scan_zcode(
     errors: List[str],
     *,
     db_path: Optional[Path] = None,
+    cite: Optional[_CitationIndex] = None,
+    session_ids: Optional[Set[str]] = None,
+    keep_outside_window: bool = False,
 ) -> List[Dict[str, Any]]:
     db = Path(db_path) if db_path else base / ".zcode" / "cli" / "db" / "db.sqlite"
     if not db.exists():
@@ -393,11 +747,26 @@ def _scan_zcode(
     lo_ms = int((cutoff - timedelta(days=window_days)).timestamp() * 1000)
     hi_ms = int((cutoff + timedelta(days=window_days)).timestamp() * 1000)
     try:
-        sessions = conn.execute(
-            "SELECT id, title, directory, time_created, time_updated FROM session "
-            "WHERE time_created >= ? AND time_created <= ? ORDER BY time_created",
-            (lo_ms, hi_ms),
-        ).fetchall()
+        if session_ids is not None:
+            ids = [str(s) for s in session_ids]
+            sessions = []
+            for start in range(0, len(ids), 500):
+                chunk = ids[start : start + 500]
+                marks = ",".join("?" for _ in chunk)
+                sessions.extend(
+                    conn.execute(
+                        "SELECT id, title, directory, time_created, time_updated FROM session "
+                        f"WHERE id IN ({marks}) ORDER BY time_created",
+                        chunk,
+                    ).fetchall()
+                )
+            sessions.sort(key=lambda row: row["time_created"] or 0)
+        else:
+            sessions = conn.execute(
+                "SELECT id, title, directory, time_created, time_updated FROM session "
+                "WHERE time_created >= ? AND time_created <= ? ORDER BY time_created",
+                (lo_ms, hi_ms),
+            ).fetchall()
     except sqlite3.Error as exc:
         errors.append(f"zcode session: {exc}")
         conn.close()
@@ -409,8 +778,10 @@ def _scan_zcode(
             started_at = _ms_to_iso(s["time_created"])
             if not started_at:
                 continue
+            updated_at = _ms_to_iso(s["time_updated"])
             cwd = (s["directory"] or "") if "directory" in s.keys() else ""
-            probe, cache = _Probe(), _CacheMeter()
+            probe = _Probe(cite, fallback_ts=updated_at or started_at)
+            cache = _CacheMeter()
             try:
                 _zcode_transcript(conn, sid, probe)
             except sqlite3.Error as exc:  # pragma: no cover - defensive
@@ -424,10 +795,12 @@ def _scan_zcode(
                 session_id=sid,
                 cwd=cwd,
                 started_at=started_at,
+                updated_at=updated_at,
                 cutoff=cutoff,
                 window_days=window_days,
                 probe=probe,
                 cache=cache,
+                keep_outside_window=keep_outside_window,
             )
             if event:
                 out.append(event)
@@ -487,10 +860,10 @@ def _skip_by_mtime(path: Path, cutoff: datetime, window_days: int) -> bool:
         mtime = path.stat().st_mtime
     except OSError:
         return True
-    # a transcript cannot start after it was last written; allow a day of slack
+    # Only skip files untouched since before the window started; a session modified
+    # after the window end can still contain messages from inside the window.
     lo = (cutoff - timedelta(days=window_days)).timestamp() - 86400
-    hi = (cutoff + timedelta(days=window_days)).timestamp() + 86400
-    return mtime < lo or mtime > hi
+    return mtime < lo
 
 
 def _scan_claude(
@@ -498,11 +871,17 @@ def _scan_claude(
     cutoff: datetime,
     window_days: int,
     errors: List[str],
+    *,
+    cite: Optional[_CitationIndex] = None,
+    session_ids: Optional[Set[str]] = None,
+    keep_outside_window: bool = False,
 ) -> List[Dict[str, Any]]:
     root = base / ".claude" / "projects"
     out: List[Dict[str, Any]] = []
     for path in _jsonl_paths(root):
-        if _skip_by_mtime(path, cutoff, window_days):
+        if session_ids is None and _skip_by_mtime(path, cutoff, window_days):
+            continue
+        if session_ids is not None and not any(sid in path.stem for sid in session_ids):
             continue
         try:
             entries = list(common.iter_jsonl(path))
@@ -510,14 +889,17 @@ def _scan_claude(
             continue
         if not entries:
             continue
-        sid, cwd, started = path.stem, "", ""
-        probe, cache = _Probe(), _CacheMeter()
+        sid, cwd, started, last_ts = path.stem, "", "", ""
+        probe = _Probe(cite)
+        cache = _CacheMeter()
         for obj in entries:
             sid = str(obj.get("sessionId") or sid)
             cwd = str(obj.get("cwd") or cwd)
-            ts = obj.get("timestamp")
+            ts = str(obj.get("timestamp") or "")
             if ts and not started:
-                started = str(ts)
+                started = ts
+            if ts:
+                last_ts = ts
             otype = obj.get("type")
             if otype not in ("user", "assistant"):
                 continue
@@ -531,25 +913,31 @@ def _scan_claude(
                 )
             for kind, payload in _claude_blocks(msg.get("content")):
                 if kind == "tool":
-                    probe.tool(payload)
+                    probe.tool(payload, ts)
                 elif otype == "assistant":
-                    probe.assistant(payload)
+                    probe.assistant(payload, ts)
                 else:
-                    probe.user(payload)
+                    probe.user(payload, ts)
+        updated_at = last_ts
         if not started:
             try:
-                started = iso(datetime.fromtimestamp(path.stat().st_mtime, tz=timezone.utc))
+                mtime_iso = iso(datetime.fromtimestamp(path.stat().st_mtime, tz=timezone.utc))
             except OSError:  # pragma: no cover - defensive
                 continue
+            started = mtime_iso
+            updated_at = updated_at or mtime_iso
+        probe._fallback_ts = updated_at or started
         event = _build_event(
             agent="claude-code",
             session_id=sid,
             cwd=cwd,
             started_at=started,
+            updated_at=updated_at,
             cutoff=cutoff,
             window_days=window_days,
             probe=probe,
             cache=cache,
+            keep_outside_window=keep_outside_window,
         )
         if event:
             out.append(event)
@@ -580,11 +968,17 @@ def _scan_codex(
     cutoff: datetime,
     window_days: int,
     errors: List[str],
+    *,
+    cite: Optional[_CitationIndex] = None,
+    session_ids: Optional[Set[str]] = None,
+    keep_outside_window: bool = False,
 ) -> List[Dict[str, Any]]:
     root = base / ".codex" / "sessions"
     out: List[Dict[str, Any]] = []
     for path in _jsonl_paths(root):
-        if _skip_by_mtime(path, cutoff, window_days):
+        if session_ids is None and _skip_by_mtime(path, cutoff, window_days):
+            continue
+        if session_ids is not None and not any(sid in path.stem for sid in session_ids):
             continue
         try:
             entries = list(common.iter_jsonl(path))
@@ -592,15 +986,18 @@ def _scan_codex(
             continue
         if not entries:
             continue
-        sid, cwd, started = path.stem, "", ""
-        probe, cache = _Probe(), _CacheMeter()
+        sid, cwd, started, last_ts = path.stem, "", "", ""
+        probe = _Probe(cite)
+        cache = _CacheMeter()
         last_usage: Dict[str, Any] = {}
         for obj in entries:
             otype = obj.get("type")
             payload = obj.get("payload") if isinstance(obj.get("payload"), dict) else {}
-            ts = obj.get("timestamp")
+            ts = str(obj.get("timestamp") or "")
             if ts and not started:
-                started = str(ts)
+                started = ts
+            if ts:
+                last_ts = ts
             if otype == "session_meta":
                 sid = str(payload.get("id") or sid)
                 cwd = str(payload.get("cwd") or cwd)
@@ -609,9 +1006,9 @@ def _scan_codex(
                 if ptype == "message":
                     text = _flatten_content(payload.get("content"))
                     if payload.get("role") == "assistant":
-                        probe.assistant(text)
+                        probe.assistant(text, ts)
                     else:
-                        probe.user(text)
+                        probe.user(text, ts)
                 elif ptype in (
                     "function_call",
                     "function_call_output",
@@ -619,13 +1016,13 @@ def _scan_codex(
                     "custom_tool_call",
                     "custom_tool_call_output",
                 ):
-                    probe.tool(json.dumps(payload, ensure_ascii=False))
+                    probe.tool(json.dumps(payload, ensure_ascii=False), ts)
             elif otype == "event_msg":
                 etype = payload.get("type")
                 if etype == "user_message":
-                    probe.user(str(payload.get("message") or ""))
+                    probe.user(str(payload.get("message") or ""), ts)
                 elif etype == "agent_message":
-                    probe.assistant(str(payload.get("message") or ""))
+                    probe.assistant(str(payload.get("message") or ""), ts)
                 elif etype == "token_count":
                     info = payload.get("info") if isinstance(payload.get("info"), dict) else {}
                     usage = info.get("total_token_usage")
@@ -636,20 +1033,26 @@ def _scan_codex(
                 input_tokens=last_usage.get("input_tokens"),
                 cache_read=last_usage.get("cached_input_tokens"),
             )
+        updated_at = last_ts
         if not started:
             try:
-                started = iso(datetime.fromtimestamp(path.stat().st_mtime, tz=timezone.utc))
+                mtime_iso = iso(datetime.fromtimestamp(path.stat().st_mtime, tz=timezone.utc))
             except OSError:  # pragma: no cover - defensive
                 continue
+            started = mtime_iso
+            updated_at = updated_at or mtime_iso
+        probe._fallback_ts = updated_at or started
         event = _build_event(
             agent="codex",
             session_id=sid,
             cwd=cwd,
             started_at=started,
+            updated_at=updated_at,
             cutoff=cutoff,
             window_days=window_days,
             probe=probe,
             cache=cache,
+            keep_outside_window=keep_outside_window,
         )
         if event:
             out.append(event)
@@ -665,24 +1068,104 @@ def scan_sessions(
     home: Optional[Path] = None,
     window_days: Optional[int] = None,
     zcode_db: Optional[Path] = None,
+    rescan: bool = False,
 ) -> Dict[str, Any]:
     """Scan local agent transcripts around the cutoff and upsert ``observe_event``.
 
     ``home`` is the *user home* that holds ``.zcode`` / ``.claude`` / ``.codex``;
     it exists so tests never touch the real machine.
+
+    ``rescan=True`` re-derives every stored event from its source (even when it
+    fell out of the mtime window) and re-applies the current exclusion rules, so
+    a rule change or a citation-logic change can be retrodicted.  It is
+    idempotent and never touches ``audit_label`` / ``audit_note``.
     """
     base = Path(home) if home else Path.home()
     cutoff_iso, cutoff, wd = _experiment(store, window_days)
     errors: List[str] = []
+    rules = exclusion_rules(store)
+    cite = _CitationIndex(store.facts_for_citation())
+
+    stored: List[Dict[str, Any]] = []
+    known: Dict[str, Set[str]] = {}
+    if rescan:
+        stored = store.observe_events(limit=1_000_000)
+        for old in stored:
+            known.setdefault(str(old.get("agent") or ""), set()).add(
+                str(old.get("session_id") or "")
+            )
 
     events: List[Dict[str, Any]] = []
-    events += _scan_zcode(base, cutoff, wd, errors, db_path=zcode_db)
-    events += _scan_claude(base, cutoff, wd, errors)
-    events += _scan_codex(base, cutoff, wd, errors)
+    events += _scan_zcode(
+        base,
+        cutoff,
+        wd,
+        errors,
+        db_path=zcode_db,
+        cite=cite,
+        session_ids=known.get("zcode") if rescan else None,
+        keep_outside_window=rescan,
+    )
+    events += _scan_claude(
+        base,
+        cutoff,
+        wd,
+        errors,
+        cite=cite,
+        session_ids=known.get("claude-code") if rescan else None,
+        keep_outside_window=rescan,
+    )
+    events += _scan_codex(
+        base,
+        cutoff,
+        wd,
+        errors,
+        cite=cite,
+        session_ids=known.get("codex") if rescan else None,
+        keep_outside_window=rescan,
+    )
 
     scanned_at = iso()
+    excluded = {"sessions": 0, "triggered_read": 0, "triggered_write": 0}
     for event in events:
+        reason = exclusion_reason(
+            cwd=event.get("cwd"),
+            session_id=event.get("session_id"),
+            rules=rules,
+        )
+        event["excluded"] = 1 if reason else 0
+        event["exclude_reason"] = reason
         store.observe_upsert_event(dict(event, scanned_at=scanned_at))
+        if reason:
+            excluded["sessions"] += 1
+            excluded["triggered_read"] += int(bool(event.get("triggered_read")))
+            excluded["triggered_write"] += int(bool(event.get("triggered_write")))
+
+    rescanned = 0
+    if rescan:
+        found = {event["event_key"] for event in events}
+        for old in stored:
+            if old["event_key"] in found:
+                continue
+            updated = dict(old)
+            start = _aware(parse_iso(str(old.get("started_at") or "")))
+            if start is not None:
+                updated["period"] = BASELINE if start < cutoff else ACTIVE
+                updated["day"] = str(old.get("started_at") or "")[:10]
+            reason = exclusion_reason(
+                cwd=old.get("cwd"),
+                session_id=old.get("session_id"),
+                rules=rules,
+            )
+            updated["excluded"] = 1 if reason else 0
+            updated["exclude_reason"] = reason
+            updated["scanned_at"] = scanned_at
+            store.observe_upsert_event(updated)
+            rescanned += 1
+            if reason:
+                excluded["sessions"] += 1
+                excluded["triggered_read"] += int(bool(old.get("triggered_read")))
+                excluded["triggered_write"] += int(bool(old.get("triggered_write")))
 
     by_agent: Dict[str, int] = {}
     for event in events:
@@ -704,34 +1187,96 @@ def scan_sessions(
             "active": len(events) - baseline,
         },
         "by_agent": by_agent,
+        "excluded": excluded,
+        "rescanned": rescanned,
         "errors": errors,
     }
 
 
-def _metrics(events: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
-    total = len(events)
-    triggered = sum(1 for e in events if e.get("triggered_read"))
-    writes = sum(1 for e in events if e.get("triggered_write"))
-    corrected = sum(
-        1 for e in events if e.get("triggered_read") and e.get("user_correction")
+def _trigger_period(event: Dict[str, Any], stamp_key: str, cutoff: datetime) -> str:
+    """Period a trigger belongs to, by *when it happened* (fallback: session)."""
+    stamp = str(event.get(stamp_key) or event.get("started_at") or "")
+    moment = _aware(parse_iso(stamp))
+    if moment is None:
+        return str(event.get("period") or "")
+    return BASELINE if moment < cutoff else ACTIVE
+
+
+def _in_window(event: Dict[str, Any], cutoff: datetime, window_days: int) -> bool:
+    start = _aware(parse_iso(str(event.get("started_at") or "")))
+    if start is None:
+        return False
+    return (
+        cutoff - timedelta(days=window_days)
+        <= start
+        <= cutoff + timedelta(days=window_days)
     )
-    correct = sum(1 for e in events if e.get("audit_label") == "correct")
-    wrong = sum(1 for e in events if e.get("audit_label") == "wrong")
+
+
+def _carry_over(events: Sequence[Dict[str, Any]], cutoff: datetime) -> int:
+    """Sessions that started in the baseline but touched memory in the active."""
+    count = 0
+    for e in events:
+        if e.get("period") != BASELINE:
+            continue
+        read_after = bool(e.get("triggered_read")) and _trigger_period(
+            e, "read_at", cutoff
+        ) == ACTIVE
+        write_after = bool(e.get("triggered_write")) and _trigger_period(
+            e, "write_at", cutoff
+        ) == ACTIVE
+        if read_after or write_after:
+            count += 1
+    return count
+
+
+def _metrics(
+    events: Sequence[Dict[str, Any]],
+    period: str,
+    cutoff: datetime,
+) -> Dict[str, Any]:
+    session_events = [e for e in events if str(e.get("period") or "") == period]
+    read_events = [
+        e
+        for e in events
+        if e.get("triggered_read")
+        and _trigger_period(e, "read_at", cutoff) == period
+    ]
+    write_events = [
+        e
+        for e in events
+        if e.get("triggered_write")
+        and _trigger_period(e, "write_at", cutoff) == period
+    ]
+    sessions = len(session_events)
+    injected = sum(1 for e in session_events if e.get("injected"))
+    triggered = len(read_events)
+    writes = len(write_events)
+    cited = sum(1 for e in read_events if e.get("cited_fact"))
+    injected_cited = sum(1 for e in session_events if e.get("injected") and e.get("cited_fact"))
+    corrected = sum(1 for e in read_events if e.get("user_correction"))
+    correct = sum(1 for e in session_events if e.get("audit_label") == "correct")
+    wrong = sum(1 for e in session_events if e.get("audit_label") == "wrong")
     caches = [
         float(e["cache_hit_rate"])
-        for e in events
+        for e in session_events
         if e.get("cache_hit_rate") is not None and float(e["cache_hit_rate"]) >= 0
     ]
     return {
-        "sessions": total,
+        "sessions": sessions,
+        "injected": injected,
+        "injected_rate": _pct(injected, sessions),
+        "injected_cited": injected_cited,
         "triggered_read": triggered,
         "triggered_write": writes,
-        "cited_fact": sum(1 for e in events if e.get("cited_fact")),
-        "user_correction": sum(1 for e in events if e.get("user_correction")),
-        "trigger_read_rate": _pct(triggered, total),
-        "trigger_write_rate": _pct(writes, total),
-        "proxy_precision": _pct(triggered - corrected, triggered),
+        "cited_fact": cited,
+        "cited_rate": _pct(cited, triggered),
+        "user_correction": corrected,
+        "trigger_read_rate": _pct(triggered, sessions),
+        "trigger_write_rate": _pct(writes, sessions),
+        "no_correction_rate": _pct(triggered - corrected, triggered),
         "triggered_unflagged": triggered - corrected,
+        "carry_over": _carry_over(events, cutoff) if period == ACTIVE else 0,
         "audited_count": correct + wrong,
         "audited_correct": correct,
         "audited_wrong": wrong,
@@ -740,41 +1285,124 @@ def _metrics(events: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
     }
 
 
-def _daily(events: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    buckets: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
-    for e in events:
-        buckets.setdefault((e.get("day") or "", e.get("period") or ""), []).append(e)
-    out: List[Dict[str, Any]] = []
-    for (day, period), group in sorted(buckets.items()):
-        m = _metrics(group)
-        out.append(
-            {
+def _day_period(day: str, cutoff: datetime) -> str:
+    return BASELINE if day < iso(cutoff)[:10] else ACTIVE
+
+
+def _daily(events: Sequence[Dict[str, Any]], cutoff: datetime) -> List[Dict[str, Any]]:
+    """Daily trend: sessions by start day, activity and triggers by touch day."""
+    rows: Dict[Tuple[str, str], Dict[str, Any]] = {}
+    caches: Dict[Tuple[str, str], List[float]] = {}
+
+    def slot(day: str, period: str) -> Dict[str, Any]:
+        key = (day, str(period or ""))
+        if key not in rows:
+            rows[key] = {
                 "date": day,
-                "period": period,
-                "sessions": m["sessions"],
-                "trigger_read_rate": m["trigger_read_rate"],
-                "trigger_write_rate": m["trigger_write_rate"],
-                "proxy_precision": m["proxy_precision"],
-                "avg_cache_hit_rate": m["avg_cache_hit_rate"],
+                "period": str(period or ""),
+                "sessions": 0,
+                "active_sessions": 0,
+                "triggered_read": 0,
+                "triggered_write": 0,
+                "cited_fact": 0,
+                "user_correction": 0,
+                "trigger_read_rate": 0.0,
+                "trigger_write_rate": 0.0,
+                "cited_rate": 0.0,
+                "no_correction_rate": 0.0,
+                "avg_cache_hit_rate": -1.0,
             }
+            caches[key] = []
+        return rows[key]
+
+    for event in events:
+        start_day = str(event.get("started_at") or event.get("day") or "")[:10]
+        period = str(event.get("period") or "")
+        if start_day:
+            row = slot(start_day, period)
+            row["sessions"] += 1
+            cache = event.get("cache_hit_rate")
+            if cache is not None and float(cache) >= 0:
+                caches[(start_day, period)].append(float(cache))
+
+        for day in event.get("active_days") or []:
+            day = str(day or "")[:10]
+            if day:
+                slot(day, _day_period(day, cutoff))["active_sessions"] += 1
+
+        if event.get("triggered_read"):
+            day = str(event.get("read_at") or event.get("started_at") or "")[:10]
+            if day:
+                row = slot(day, _trigger_period(event, "read_at", cutoff))
+                row["triggered_read"] += 1
+                if event.get("cited_fact"):
+                    row["cited_fact"] += 1
+                if event.get("user_correction"):
+                    row["user_correction"] += 1
+
+        if event.get("triggered_write"):
+            day = str(event.get("write_at") or event.get("started_at") or "")[:10]
+            if day:
+                slot(day, _trigger_period(event, "write_at", cutoff))[
+                    "triggered_write"
+                ] += 1
+
+    out: List[Dict[str, Any]] = []
+    for key in sorted(rows):
+        row = rows[key]
+        denominator = row["active_sessions"] or row["sessions"]
+        row["trigger_read_rate"] = _pct(row["triggered_read"], denominator)
+        row["trigger_write_rate"] = _pct(row["triggered_write"], denominator)
+        row["cited_rate"] = _pct(row["cited_fact"], row["triggered_read"])
+        row["no_correction_rate"] = _pct(
+            row["triggered_read"] - row["user_correction"], row["triggered_read"]
         )
+        values = caches[key]
+        row["avg_cache_hit_rate"] = (
+            round(sum(values) / len(values), 2) if values else -1.0
+        )
+        out.append(row)
     return out
 
 
-def build_report(store: Store, *, pending_limit: int = 10) -> Dict[str, Any]:
-    """Aggregate the ledger into baseline/active metrics + daily trend."""
+def build_report(
+    store: Store,
+    *,
+    pending_limit: int = 10,
+    include_excluded: bool = False,
+) -> Dict[str, Any]:
+    """Aggregate the ledger into baseline/active metrics + daily trend.
+
+    Excluded (test/development) sessions are hidden unless
+    ``include_excluded=True``; they are still counted in ``excluded`` so the
+    report can state exactly what was dropped.
+    """
     cfg = store.observe_config()
     cutoff_iso = cfg.get(CONFIG_CUTOFF) or ""
+    cutoff = _aware(parse_iso(cutoff_iso)) or datetime.now(timezone.utc)
     wd = int(cfg.get(CONFIG_WINDOW) or WINDOW_DAYS_DEFAULT)
-    events = store.observe_events(limit=1_000_000)
+    all_events = store.observe_events(limit=1_000_000)
+    window_events = [e for e in all_events if _in_window(e, cutoff, wd)]
 
-    baseline_events = [e for e in events if e.get("period") == BASELINE]
-    active_events = [e for e in events if e.get("period") == ACTIVE]
-    baseline = _metrics(baseline_events)
-    active = _metrics(active_events)
+    hidden = [e for e in window_events if int(e.get("excluded") or 0)]
+    events = (
+        window_events
+        if include_excluded
+        else [e for e in window_events if not int(e.get("excluded") or 0)]
+    )
+
+    baseline = _metrics(events, BASELINE, cutoff)
+    active = _metrics(events, ACTIVE, cutoff)
 
     deltas: Dict[str, Any] = {}
-    for key in ("trigger_read_rate", "trigger_write_rate", "proxy_precision", "avg_cache_hit_rate"):
+    for key in (
+        "injected_rate",
+        "trigger_read_rate",
+        "trigger_write_rate",
+        "cited_rate",
+        "no_correction_rate",
+        "avg_cache_hit_rate",
+    ):
         b, a = baseline[key], active[key]
         if key == "avg_cache_hit_rate" and (b < 0 or a < 0):
             deltas[key] = None
@@ -790,6 +1418,7 @@ def build_report(store: Store, *, pending_limit: int = 10) -> Dict[str, Any]:
             "period": e["period"],
             "day": e["day"],
             "started_at": e["started_at"],
+            "read_at": e.get("read_at") or "",
             "cited_fact": int(e.get("cited_fact") or 0),
             "user_correction": int(e.get("user_correction") or 0),
             "read_files": e.get("read_files") or [],
@@ -818,9 +1447,28 @@ def build_report(store: Store, *, pending_limit: int = 10) -> Dict[str, Any]:
         "baseline": baseline,
         "active": active,
         "delta": deltas,
-        "daily": _daily(events),
+        "carry_over": active["carry_over"],
+        "daily": _daily(events, cutoff),
         "pending_audit": pending,
         "by_agent": by_agent,
+        "include_excluded": bool(include_excluded),
+        "excluded": {
+            "sessions": len(hidden),
+            "triggered_read": sum(1 for e in hidden if e.get("triggered_read")),
+            "triggered_write": sum(1 for e in hidden if e.get("triggered_write")),
+            "sample": [
+                {
+                    "agent": e.get("agent") or "",
+                    "session_id": e.get("session_id") or "",
+                    "day": e.get("day") or "",
+                    "exclude_reason": e.get("exclude_reason") or "",
+                    "triggered_read": int(bool(e.get("triggered_read"))),
+                    "triggered_write": int(bool(e.get("triggered_write"))),
+                }
+                for e in hidden[:20]
+            ],
+        },
+        "exclusion_rules": exclusion_rules(store),
         "reports_dir": str(resolve_home() / "reports"),
     }
 
@@ -850,6 +1498,7 @@ def render_markdown_report(report: Dict[str, Any]) -> str:
     a = report.get("active") or {}
     d = report.get("delta") or {}
     wd = report.get("window_days") or WINDOW_DAYS_DEFAULT
+    excluded = report.get("excluded") or {}
 
     lines: List[str] = [
         "# shadow-memory · 7 天触发率与准确率观测报告",
@@ -857,6 +1506,12 @@ def render_markdown_report(report: Dict[str, Any]) -> str:
         f"- 生成时间：`{report.get('generated_at') or ''}`",
         f"- 配置分界线：`{report.get('baseline_cutoff_iso') or '未设置'}`",
         f"- 观测窗口：配置前 {wd} 天 vs 配置后 {wd} 天",
+        f"- 已排除 {excluded.get('sessions', 0)} 个会话"
+        f"（其中触发读 {excluded.get('triggered_read', 0)} / "
+        f"写 {excluded.get('triggered_write', 0)}）"
+        + ("　*本次报表含排除项*" if report.get("include_excluded") else ""),
+        f"- 跨分界线 carry-over：{report.get('carry_over', 0)} 个会话"
+        "（会话数计基线，触发计实测）",
         "",
         "## 核心指标对比",
         "",
@@ -864,12 +1519,17 @@ def render_markdown_report(report: Dict[str, Any]) -> str:
         "| --- | ---: | ---: | ---: |",
         f"| 会话数 | {_fmt(b.get('sessions'), pct=False)} | "
         f"{_fmt(a.get('sessions'), pct=False)} | {_fmt_delta(d.get('sessions'), pct=False)} |",
-        f"| 触发读记忆率 | {_fmt(b.get('trigger_read_rate'))} | "
+        f"| 被动注入率（AGENTS.md / Hook） | {_fmt(b.get('injected_rate'))} | "
+        f"{_fmt(a.get('injected_rate'))} | {_fmt_delta(d.get('injected_rate'))} |",
+        f"| 触发读记忆率（主动读文件） | {_fmt(b.get('trigger_read_rate'))} | "
         f"{_fmt(a.get('trigger_read_rate'))} | {_fmt_delta(d.get('trigger_read_rate'))} |",
         f"| 触发写记忆率 | {_fmt(b.get('trigger_write_rate'))} | "
         f"{_fmt(a.get('trigger_write_rate'))} | {_fmt_delta(d.get('trigger_write_rate'))} |",
-        f"| 代理准确率（引用短ID/无纠偏） | {_fmt(b.get('proxy_precision'))} | "
-        f"{_fmt(a.get('proxy_precision'))} | {_fmt_delta(d.get('proxy_precision'))} |",
+        f"| 引用率（触发读中引用事实） | {_fmt(b.get('cited_rate'))} | "
+        f"{_fmt(a.get('cited_rate'))} | {_fmt_delta(d.get('cited_rate'))} |",
+        f"| 无纠偏率（仅表示未出现纠偏用语，不代表准确） | "
+        f"{_fmt(b.get('no_correction_rate'))} | {_fmt(a.get('no_correction_rate'))} | "
+        f"{_fmt_delta(d.get('no_correction_rate'))} |",
         f"| 人工核验准确率 | {_fmt(b.get('audited_precision'))} "
         f"({b.get('audited_count', 0)} 条) | {_fmt(a.get('audited_precision'))} "
         f"({a.get('audited_count', 0)} 条) | — |",
@@ -878,23 +1538,26 @@ def render_markdown_report(report: Dict[str, Any]) -> str:
         "",
         "## 每日趋势",
         "",
-        "| 日期 | 阶段 | 会话 | 触发读 | 触发写 | 代理准确率 | 缓存命中 |",
-        "| --- | --- | ---: | ---: | ---: | ---: | ---: |",
+        "| 日期 | 阶段 | 会话（按开始日） | 当日活跃 | 触发读 | 触发写 | 引用率 | 无纠偏率 | 缓存命中 |",
+        "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
     for row in report.get("daily") or []:
         lines.append(
-            "| {date} | {period} | {sessions} | {read} | {write} | {prec} | {cache} |".format(
+            "| {date} | {period} | {sessions} | {active} | {read} | {write} | "
+            "{cited} | {nocorr} | {cache} |".format(
                 date=row.get("date") or "",
                 period="配置前" if row.get("period") == BASELINE else "配置后",
                 sessions=row.get("sessions") or 0,
-                read=_fmt(row.get("trigger_read_rate")),
-                write=_fmt(row.get("trigger_write_rate")),
-                prec=_fmt(row.get("proxy_precision")),
+                active=row.get("active_sessions") or 0,
+                read=row.get("triggered_read") or 0,
+                write=row.get("triggered_write") or 0,
+                cited=_fmt(row.get("cited_rate")),
+                nocorr=_fmt(row.get("no_correction_rate")),
                 cache=_fmt(row.get("avg_cache_hit_rate")),
             )
         )
     if not report.get("daily"):
-        lines.append("| — | — | 0 | — | — | — | — |")
+        lines.append("| — | — | 0 | 0 | 0 | 0 | — | — | — |")
 
     lines += ["", "## 待人工抽样复核（最近 10 条触发会话）", ""]
     pending = report.get("pending_audit") or []
@@ -903,7 +1566,7 @@ def render_markdown_report(report: Dict[str, Any]) -> str:
     for p in pending:
         flags = []
         if p.get("cited_fact"):
-            flags.append("引用短ID")
+            flags.append("引用已存在事实")
         flags.append("有纠偏信号" if p.get("user_correction") else "无纠偏")
         lines.append(
             f"- [ ] `{p.get('agent')}:{p.get('session_id')}` · {p.get('day')} · "
@@ -919,8 +1582,14 @@ def render_markdown_report(report: Dict[str, Any]) -> str:
         "`LIVE_PULSE.md`、`.agents/sessions/`；用户输入的提示词不计（`AGENTS.md` 每次都会注入，"
         "计入会把触发率钉死在 100%）。",
         "- 触发写：出现 `.agents/inbox.jsonl` 或 `smem write`。",
-        "- 代理准确率：触发会话中「未被用户纠偏」的占比；纠偏词表："
-        "记错 / 不是这个 / 搞混 / 已经改了 / 不是旧的 / 别用旧 / 用错 / 拿错。",
+        "- 引用率：触发读的会话中，读取**之后**引用了「该时刻已存在」的事实（6 位短 ID / "
+        "完整 ID / active 事实正文连续 ≥12 字符原文）的占比。安装前会话不可能引用，恒为 0。",
+        "- 无纠偏率：触发读会话中「未被用户纠偏」的占比，**仅表示未出现纠偏用语，不代表准确**；"
+        "纠偏词表：记错 / 不是这个 / 搞混 / 已经改了 / 不是旧的 / 别用旧 / 用错 / 拿错。",
+        "- 样本排除：cwd 位于系统临时目录、目录名含 eval / smoke / blind、或显式登记的"
+        "会话/前缀默认排除；数据只打标不删除，`--include-excluded` 可看全量口径。",
+        "- 归日：读/写按首次触达时间（`read_at` / `write_at`）所在日统计，会话数按开始日统计；"
+        "「当日活跃」= 该日有消息的会话。跨分界线会话的触发计入实测并标注 carry-over。",
         "- 人工核验准确率：仅统计已打标（correct / wrong）的会话，`na` 不计入分母。",
         "- 缓存命中率：`cache_read / (input + cache_read + cache_creation)`，"
         "无账单数据时记 `—`。",

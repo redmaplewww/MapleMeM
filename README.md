@@ -102,6 +102,9 @@ smem restore 63bd40                         # 误删可恢复（Web 页也有按
 | `smem init [--yes] [--create-missing] [--agent codex]` | 接入 Agent，默认 dry-run |
 | `smem uninstall [--yes]` | 移除受控块，默认 dry-run |
 | `smem sync [--cwd .] [--all] [--inject-agents-md] [--json]` | 采集 + 消费 inbox + 重编译 |
+| `smem backfill --all [--json]` | 确定性历史回填（零 LLM）：修复孤儿摘要、清理噪声项目与云同步冲突、生成全局项目地图与高频入口文件 |
+| `smem archive --sessions [--inject-agents-md] [--json]` | 全量历史会话按月归档（`sessions/archive/YYYY-MM.md` + `sessions/index.md`）并内联摘要到 `AGENTS.md` |
+| `smem observe start\|run\|audit\|exclude` | 7 天对照观测（区分被动注入 `injected` 与主动读文件 `triggered_read`，自动排除临时/测试会话） |
 | `smem start [--port 17820] [--open] [--no-daemon]` | 常驻守护 + HTTP 查看页 |
 | `smem web [--port 17820]` | 同上，并自动打开浏览器 |
 | `smem write -k <kind> <text> [--cwd .] [--replace #id] [--evidence ...] [--ttl 天]` | 写一条记忆 |
@@ -151,12 +154,14 @@ smem restore 63bd40                         # 误删可恢复（Web 页也有按
 
 ```
 项目/
-├── AGENTS.md                    # ← 只注入这一小段受控块（缓存安全，活跃期不更新）
+├── AGENTS.md                    # ← 受控块直接内联全局项目地图 + 本项目摘要（活跃期 180s 内推迟更新，缓存安全）
 └── .agents/                     # git 自动忽略（写入 .git/info/exclude，无 git 则本地 .gitignore）
-    ├── MEMORY.md                # 450 token 索引：Top3 红线 + 最新交接 + 最近会话
-    ├── decisions.md             # 全量 active 记忆，含完整 fact_id、依据、来源
+    ├── MEMORY.md                # ≤450 token 索引：全局红线 + Top3 红线 + 最新交接 + 最近会话
+    ├── decisions.md             # 全量 active 记忆（含全局与本项目），含完整 fact_id、依据、来源
     ├── LIVE_PULSE.md            # 30 分钟内活跃会话（真实总数，展示前 10，RUNNING/RECENT）
     ├── sessions/
+    │   ├── index.md             # 按月归档总索引（全量历史，不限 15 条）
+    │   ├── archive/YYYY-MM.md   # 按月会话全量归档（保留行内代码标识，不截断深层历史）
     │   ├── s_<8位hex>.md        # 单次跨 Agent 会话档案卡（最近 15 次）
     │   └── latest.md            # 最近 15 次会话一览
     ├── inbox.jsonl              # ← 你/Agent 往这里丢一行 JSON，5 秒内被消费
@@ -200,32 +205,32 @@ ZCode DB   ──┘        │
 
 关键设计：
 
-- **去重**：字符 bigram Jaccard ≥ 0.80 自动合并（同项目 + 同 scope + 同 kind），保留更完整的表述并合并依据。
+- **去重**：字符 bigram Jaccard ≥ 0.95 自动合并（同项目 + 同 scope + 同 kind），保留原始主句并把两次表述追加进 `evidence`，避免误合并相似但不同的结论。
 - **取代**：`supersedes_id` 双向指针（`superseded_by`），`get_fact_chain()` 按指针拓扑行走，不依赖时间戳排序。
 - **中文检索**：FTS5 `unicode61` 会把整串汉字当一个词，因此索引与查询都做 bigram 展开（`影子记忆` → `影子 子记 记忆`），实现子串命中。
 - **缓存安全**：180s 内有活跃会话就推迟 `AGENTS.md` 更新（`agents_md_deferred=True`）；内容相同则不写文件。
 
 ---
 
-## 真实盲测基准
+## 真实工作区端到端实测（2026-11-29）
 
-使用真实独立 Agent 会话（零路径提示、零 Session ID 提示）跑完 **10 组端到端盲测**（涵盖跨会话综合总结、跨 Agent 接力、20 会话抗噪深埋检索、3 次连续改口版本冲突、未知项拒答防幻觉、同名双模块防串味、零预填全链路接力、并发双窗口缓存保护）：
+> 注：早期 README 中的「10/10 盲测 100%」来自前代 `agent-hub` 受控测试环境，并非独立版 MapleMeM 的真实工作区结果，现已替换为独立版在真实生产工作区的实测口径与失败归因。
 
-| 评估维度 | 实测结果 |
-|---|---|
-| **无感跨 Session / 跨 Agent 召回率** | **100%（10 / 10 组全通过）** |
-| **连续多次改口冲突消解准确率** | **100%（零新旧混答）** |
-| **未知内容拒答 / 防幻觉率** | **100% 拒答（0% 幻觉）** |
-| **同名模块防串味率** | **0% 串味** |
-| **并发活跃期 Prompt Cache 保护** | **100% 生效（`agents_md_deferred=True`，静态头 0 字节变动）** |
-| **常驻索引体积** | **≤ 450 tokens**（静态前缀高缓存命中，几乎零额外 Token 税） |
+在 2 个真实日常工作区（物理仿真/ML 工作区与 GROMACS 工程工作区，零临时目录、零提示词暗示 `.agents/`）运行 **16 组独立会话**（ZCode 默认模型 `deepseek-v4-flash` + Codex CLI `GPT-6` 跨 Agent 验证）：
+
+| 评估分层 | 实测结果（严格端到端完成） | 说明与归因 |
+|---|---|---|
+| **Tier 1 · 内联 `AGENTS.md` 召回（全局地图 / 项目红线 / 交接）** | **6 / 6（100%）** | 其中排除宿主原生 auto-memory 重叠后的**纯 MapleMeM 独立贡献为 4 / 4（100%）**，含 2 组 ZCode→Codex 跨 Agent 直接命中并引用 `#53fc26` / `#bb3ebd`（0 次多余文件读取）。 |
+| **Tier 2 · 深层历史按月归档召回（`sessions/archive/YYYY-MM.md`）** | **2 / 7（28.6%）** | ZCode 侧 **5 / 5（100%）** 主动定位并检索了月度归档，但其中 4 次在 180s 内超时（主要因早先 `strip_code` 误删行内反引号导致追查源码，以及模型在超大目录做 20+ 次冗余复核；修复 `clean_prose` 后复测已准确输出并引用归档行号）；Codex 侧 **0 / 2**，因用户全局 `AGENTS.md` 存在 3 套旧开工仪式互相竞争消耗前 8 轮工具调用。 |
+| **总体真实召回率（Tier 1 + Tier 2 合并）** | **8 / 13（61.5%）** | 真实工作区下「内联层」稳定高命中，「深层归档层」仍受宿主多套开工仪式竞争与模型过度复核影响。 |
+| **成本负样本（`ls` / 纯计算题不应读记忆）** | **0 / 3 误读（0.0%）** | ZCode 2 组 + Codex 1 组均未触发任何 `.agents/` 文件读取。 |
 
 ---
 
 ## 测试
 
 ```bash
-python -m pytest -v       # 5 个测试文件共 198 个用例，全部使用 tmp_path 隔离，绝不碰真实 ~/.zcode 等目录
+python -m pytest -v       # 7 个测试文件共 224 个用例，全部使用 tmp_path 隔离，绝不碰真实 ~/.zcode 等目录
 ```
 
 ---

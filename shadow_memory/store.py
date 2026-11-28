@@ -40,7 +40,7 @@ STATUS_SUPERSEDED = "superseded"
 STATUS_FORGOTTEN = "forgotten"
 STATUS_EXPIRED = "expired"
 
-MERGE_THRESHOLD = 0.80
+MERGE_THRESHOLD = 0.95
 SHORT_ID_LEN = 6
 
 # --- CJK handling ------------------------------------------------------------
@@ -171,7 +171,7 @@ def similarity(a: str, b: str) -> float:
     return len(A & B) / len(A | B)
 
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS project (
@@ -223,22 +223,30 @@ CREATE INDEX IF NOT EXISTS idx_digest_updated ON session_digest(updated_at);
 
 -- 7-day observation ledger: one row per agent session, split by the
 -- install cutoff into ``baseline`` vs ``active``.  ``audit_*`` columns are
--- human labels and are never overwritten by a re-scan.
+-- human labels and are never overwritten by a re-scan; ``excluded`` rows are
+-- kept (never deleted) and only hidden from the default report.
 CREATE TABLE IF NOT EXISTS observe_event (
     event_key       TEXT PRIMARY KEY,      -- "<agent>:<session_id>"
     agent           TEXT NOT NULL,
     session_id      TEXT NOT NULL,
     project_id      TEXT DEFAULT '',
     cwd             TEXT DEFAULT '',
-    period          TEXT NOT NULL,         -- "baseline" | "active"
+    period          TEXT NOT NULL,         -- "baseline" | "active" (by started_at)
     started_at      TEXT NOT NULL,         -- ISO8601
-    day             TEXT NOT NULL,         -- "YYYY-MM-DD"
+    day             TEXT NOT NULL,         -- "YYYY-MM-DD" (start day)
     triggered_read  INTEGER DEFAULT 0,
+    injected        INTEGER DEFAULT 0,
     read_files      TEXT DEFAULT '[]',
     triggered_write INTEGER DEFAULT 0,
     cited_fact      INTEGER DEFAULT 0,
     user_correction INTEGER DEFAULT 0,
     cache_hit_rate  REAL DEFAULT -1.0,     -- 0..100, -1 when unknown
+    read_at         TEXT DEFAULT '',       -- first read touch (ISO8601)
+    write_at        TEXT DEFAULT '',       -- first write touch (ISO8601)
+    last_at         TEXT DEFAULT '',       -- last observed message (ISO8601)
+    active_days     TEXT DEFAULT '[]',     -- JSON ["YYYY-MM-DD", ...] with messages
+    excluded        INTEGER DEFAULT 0,     -- 1 = hidden from the default report
+    exclude_reason  TEXT DEFAULT '',       -- "temp:..." / "cwd-keyword:eval" / ...
     audit_label     TEXT DEFAULT '',       -- "" | "correct" | "wrong" | "na"
     audit_note      TEXT DEFAULT '',
     scanned_at      TEXT NOT NULL
@@ -297,7 +305,34 @@ class Store:
                 self.fts_enabled = True
             except sqlite3.OperationalError:
                 self.fts_enabled = False
+            self._migrate_observe_event()
             self._conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
+
+    # Columns added after 0.1.0.  ``CREATE TABLE IF NOT EXISTS`` cannot evolve an
+    # existing table, so every new column is added idempotently here.  Existing
+    # rows (including ``audit_label`` / ``audit_note``) are left untouched.
+    _OBSERVE_MIGRATIONS = (
+        ("read_at", "TEXT DEFAULT ''"),
+        ("write_at", "TEXT DEFAULT ''"),
+        ("last_at", "TEXT DEFAULT ''"),
+        ("active_days", "TEXT DEFAULT '[]'"),
+        ("excluded", "INTEGER DEFAULT 0"),
+        ("exclude_reason", "TEXT DEFAULT ''"),
+        ("injected", "INTEGER DEFAULT 0"),
+    )
+
+    def _migrate_observe_event(self) -> None:
+        try:
+            cols = {r[1] for r in self._conn.execute("PRAGMA table_info(observe_event)")}
+        except sqlite3.Error:  # pragma: no cover - defensive
+            return
+        for name, ddl in self._OBSERVE_MIGRATIONS:
+            if name in cols:
+                continue
+            try:
+                self._conn.execute(f"ALTER TABLE observe_event ADD COLUMN {name} {ddl}")
+            except sqlite3.OperationalError:  # pragma: no cover - concurrent upgrade
+                pass
 
     @contextmanager
     def transaction(self):
@@ -501,11 +536,20 @@ class Store:
         if row is None:  # pragma: no cover
             return
         new_conf = max(float(row["confidence"]), float(confidence))
+        old_content = row["content"] or ""
         new_evidence = row["evidence"] or ""
         if evidence and evidence not in new_evidence:
             new_evidence = (new_evidence + " | " + evidence).strip(" |") if new_evidence else evidence
-        # prefer the longer, more informative phrasing
-        new_content = content if len(content) > len(row["content"]) else row["content"]
+        # P0-4: preserve both phrasings in evidence instead of silently discarding either
+        if content and content != old_content:
+            for phrasing in (old_content, content):
+                if phrasing and phrasing not in new_evidence:
+                    new_evidence = (
+                        (new_evidence + " | " + phrasing).strip(" |")
+                        if new_evidence
+                        else phrasing
+                    )
+        new_content = old_content
         self._conn.execute(
             "UPDATE memory_fact SET content=?, evidence=?, confidence=?, updated_at=? WHERE fact_id=?",
             (new_content, new_evidence, new_conf, iso(), fact_id),
@@ -615,6 +659,7 @@ class Store:
         self,
         q: Optional[str] = None,
         project_id: Optional[str] = None,
+        scope: Optional[str] = None,
         kind: Optional[str] = None,
         status: Optional[str] = None,
         limit: int = 100,
@@ -640,6 +685,9 @@ class Store:
         if project_id:
             where.append("f.project_id = ?")
             params.append(project_id)
+        if scope:
+            where.append("f.scope = ?")
+            params.append(scope)
         if kind:
             where.append("f.kind = ?")
             params.append(kind)
@@ -815,8 +863,9 @@ class Store:
 
     _OBSERVE_INSERT_COLS = (
         "event_key", "agent", "session_id", "project_id", "cwd", "period",
-        "started_at", "day", "triggered_read", "read_files", "triggered_write",
-        "cited_fact", "user_correction", "cache_hit_rate", "audit_label",
+        "started_at", "day", "triggered_read", "injected", "read_files", "triggered_write",
+        "cited_fact", "user_correction", "cache_hit_rate", "read_at", "write_at",
+        "last_at", "active_days", "excluded", "exclude_reason", "audit_label",
         "audit_note", "scanned_at",
     )
 
@@ -836,11 +885,21 @@ class Store:
             "started_at": str(event["started_at"]),
             "day": str(event["day"]),
             "triggered_read": int(bool(event.get("triggered_read"))),
+            "injected": int(bool(event.get("injected"))),
             "read_files": json.dumps(list(event.get("read_files") or []), ensure_ascii=False),
             "triggered_write": int(bool(event.get("triggered_write"))),
             "cited_fact": int(bool(event.get("cited_fact"))),
             "user_correction": int(bool(event.get("user_correction"))),
             "cache_hit_rate": float(event.get("cache_hit_rate", -1.0)),
+            "read_at": str(event.get("read_at") or ""),
+            "write_at": str(event.get("write_at") or ""),
+            "last_at": str(event.get("last_at") or ""),
+            "active_days": json.dumps(
+                sorted({str(d) for d in (event.get("active_days") or []) if d}),
+                ensure_ascii=False,
+            ),
+            "excluded": int(bool(event.get("excluded"))),
+            "exclude_reason": str(event.get("exclude_reason") or ""),
             "audit_label": str(event.get("audit_label") or ""),
             "audit_note": str(event.get("audit_note") or ""),
             "scanned_at": str(event.get("scanned_at") or iso()),
@@ -858,6 +917,18 @@ class Store:
             self._conn.execute(sql, tuple(row[c] for c in cols))
         return row
 
+    @staticmethod
+    def _decode_observe_row(r: sqlite3.Row) -> Dict[str, Any]:
+        d = dict(r)
+        for key, fallback in (("read_files", []), ("active_days", [])):
+            try:
+                d[key] = json.loads(d.get(key) or "null") or fallback
+            except (ValueError, TypeError):
+                d[key] = fallback
+        d["excluded"] = int(d.get("excluded") or 0)
+        d["injected"] = int(d.get("injected") or 0)
+        return d
+
     def observe_events(
         self,
         period: Optional[str] = None,
@@ -873,15 +944,7 @@ class Store:
                 "SELECT * FROM observe_event ORDER BY started_at DESC LIMIT ?",
                 (int(limit),),
             ).fetchall()
-        out: List[Dict[str, Any]] = []
-        for r in rows:
-            d = dict(r)
-            try:
-                d["read_files"] = json.loads(d.get("read_files") or "[]")
-            except (ValueError, TypeError):
-                d["read_files"] = []
-            out.append(d)
-        return out
+        return [self._decode_observe_row(r) for r in rows]
 
     def observe_find_events(self, token: str) -> List[Dict[str, Any]]:
         """Resolve a full session id / event key, else a prefix, to events."""
@@ -899,15 +962,7 @@ class Store:
                 "ORDER BY started_at DESC",
                 (like, like),
             ).fetchall()
-        out: List[Dict[str, Any]] = []
-        for r in rows:
-            d = dict(r)
-            try:
-                d["read_files"] = json.loads(d.get("read_files") or "[]")
-            except (ValueError, TypeError):
-                d["read_files"] = []
-            out.append(d)
-        return out
+        return [self._decode_observe_row(r) for r in rows]
 
     def observe_set_audit(self, event_key: str, label: str, note: str = "") -> int:
         with self._write_lock:
@@ -916,6 +971,35 @@ class Store:
                 (str(label), str(note or ""), str(event_key)),
             )
         return int(cur.rowcount or 0)
+
+    def observe_set_excluded(self, event_key: str, excluded: bool, reason: str = "") -> int:
+        with self._write_lock:
+            cur = self._conn.execute(
+                "UPDATE observe_event SET excluded=?, exclude_reason=? WHERE event_key=?",
+                (1 if excluded else 0, str(reason or "") if excluded else "", str(event_key)),
+            )
+        return int(cur.rowcount or 0)
+
+    def observe_clear_exclusion_flags(self) -> int:
+        with self._write_lock:
+            cur = self._conn.execute(
+                "UPDATE observe_event SET excluded=0, exclude_reason='' WHERE excluded<>0"
+            )
+        return int(cur.rowcount or 0)
+
+    def facts_for_citation(self, limit: int = 200000) -> List[Dict[str, Any]]:
+        """Minimal fact snapshot used to decide whether a session cited one.
+
+        Includes every status so a short id that was later superseded/forgotten
+        can still be recognised; ``created_at`` lets the observer reject any
+        citation that predates the fact (impossible before install).
+        """
+        rows = self._conn.execute(
+            "SELECT fact_id, content, status, created_at FROM memory_fact "
+            "ORDER BY created_at LIMIT ?",
+            (int(limit),),
+        ).fetchall()
+        return [dict(r) for r in rows]
 
     def reindex_fts(self) -> int:
         if not getattr(self, "fts_enabled", False):

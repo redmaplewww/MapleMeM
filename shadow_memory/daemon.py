@@ -12,12 +12,14 @@ Cadence:
 
 from __future__ import annotations
 
+import os
 import threading
 import time
 import traceback
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from .backfill import clean_sync_conflicts, is_noise_project_path
 from .collectors import collect_all
 from .compiler import compile_project, consume_inbox, inbox_paths
 from .store import Store
@@ -64,6 +66,11 @@ def run_sync(
         except Exception as exc:  # pragma: no cover - defensive
             report["errors"].append(f"collect: {exc}")
 
+    skip_noise = all_projects or not cwd
+    try:
+        current_cwd = os.path.normcase(os.path.realpath(os.getcwd()))
+    except OSError:
+        current_cwd = ""
     if all_projects:
         targets = store.list_projects()
     elif cwd:
@@ -73,10 +80,20 @@ def run_sync(
 
     for proj in targets:
         root = Path(proj["root"])
+        if skip_noise and is_noise_project_path(root):
+            try:
+                norm_root = os.path.normcase(os.path.realpath(str(root)))
+            except OSError:
+                norm_root = ""
+            if norm_root != current_cwd and not store.search_facts(
+                project_id=proj["project_id"], status="active", limit=1
+            ):
+                continue
         if not root.exists():
             report["errors"].append(f"missing root: {root}")
             continue
         try:
+            clean_sync_conflicts([root])
             proj = store.get_project(proj["project_id"]) or proj
             inbox = consume_inbox(store, proj)
             kwargs: Dict[str, Any] = {

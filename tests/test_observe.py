@@ -33,7 +33,24 @@ def env(tmp_path, monkeypatch):
     cwd = tmp_path / "proj"
     cwd.mkdir()
     store = Store(tmp_path / "smem-home" / "memory.sqlite")
-    store.ensure_project(str(cwd))
+    proj = store.ensure_project(str(cwd))
+    # Pytest's tmp_path lives under the system temp dir, which F1 excludes by default.
+    # Disable temp-dir auto-exclusion for generic tests; dedicated exclusion tests turn it on.
+    store.observe_set_config(**{observe.CONFIG_EXCLUDE_TEMP_DIRS: "0"})
+    # Seed real facts created before 2026-11-17 so strict F4 citation matching can be exercised.
+    for fid, txt in (
+        ("a1b2c30000000001", "结论 a1b2c3 历史架构方案已定稿"),
+        ("d4e5f60000000002", "决策 d4e5f6 缓存统一走本机 SQLite"),
+        ("0f0f0f0000000003", "红线 0f0f0f 禁止明文密钥落库"),
+        ("9f9f9f0000000004", "跨代理同步规则 9f9f9f 需走增量游标"),
+    ):
+        store._conn.execute(
+            "INSERT INTO memory_fact(fact_id,scope,project_id,kind,content,evidence,confidence,"
+            "status,supersedes_id,superseded_by,source_agent,source_session,ttl_days,created_at,updated_at) "
+            "VALUES(?,'project',?,'decision',?,'',0.9,'active',NULL,NULL,'zcode','',NULL,'2026-11-15T00:00:00Z','2026-11-15T00:00:00Z')",
+            (fid, proj["project_id"], txt),
+        )
+    store._conn.commit()
     yield {"store": store, "home": home, "cwd": cwd, "tmp": tmp_path}
     store.close()
 
@@ -416,11 +433,12 @@ def test_scan_zcode_classifies_and_detects_signals(env):
     report = observe.build_report(store)
     assert report["baseline"]["sessions"] == 1
     assert report["baseline"]["trigger_read_rate"] == 100.0
-    assert report["baseline"]["proxy_precision"] == 0.0
+    assert report["baseline"]["no_correction_rate"] == 0.0
     assert report["active"]["sessions"] == 3
     assert report["active"]["trigger_read_rate"] == 66.7
     assert report["active"]["trigger_write_rate"] == 33.3
-    assert report["active"]["proxy_precision"] == 50.0
+    assert report["active"]["no_correction_rate"] == 50.0
+    assert report["active"]["cited_rate"] == 100.0
     assert report["active"]["avg_cache_hit_rate"] == 50.0
 
 
@@ -685,3 +703,46 @@ def test_cli_observe_without_action_prints_usage(env, capsys):
     rc = cli.main(["--db", str(env["store"].path), "observe"])
     assert rc == 2
     assert "observe start|run|audit" in capsys.readouterr().err
+
+
+def test_injected_vs_triggered_read_split(env):
+    """Passive AGENTS.md / hook injection must not inflate triggered_read."""
+    store = env["store"]
+    observe.init_experiment(store, cutoff_iso=CUTOFF)
+    _make_zcode_db(
+        env["home"],
+        [
+            {
+                "id": "sess-injected-only",
+                "cwd": env["cwd"],
+                "created_ms": _ms("2026-11-21T10:00:00Z"),
+                "messages": [
+                    {
+                        "role": "user",
+                        "visibility": "model-only",
+                        "parts": [
+                            {
+                                "type": "text",
+                                "text": "<!-- shadow-memory-index:start -->\n### 全局地图与红线\n- #a1b2c3 已存在事实",
+                            }
+                        ],
+                    },
+                    {"role": "user", "parts": [{"type": "text", "text": "检查规范"}]},
+                    {"role": "assistant", "parts": [{"type": "text", "text": "按 #a1b2c3 规则执行。"}]},
+                ],
+            }
+        ],
+    )
+    observe.scan_sessions(store, home=env["home"])
+    ev = _events_by_session(store)["sess-injected-only"]
+    assert ev["injected"] == 1
+    assert ev["triggered_read"] == 0
+    assert ev["cited_fact"] == 1
+    rep = observe.build_report(store)
+    assert rep["active"]["injected"] == 1
+    assert rep["active"]["injected_rate"] == 100.0
+    assert rep["active"]["triggered_read"] == 0
+    assert rep["active"]["trigger_read_rate"] == 0.0
+    md = observe.render_markdown_report(rep)
+    assert "被动注入率" in md
+

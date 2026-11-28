@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import os
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from ..store import iso
 from . import common
 
 AGENT = "claude-code"
@@ -48,6 +50,64 @@ def _iter_messages(path: Path) -> Dict[str, Any]:
                 )
 
     return {"cwd": cwd, "session_id": session_id, "messages": messages, "summary": summary_line}
+
+
+def _peek_meta(path: Path, default_sid: str, *, max_lines: int = 50) -> Dict[str, str]:
+    """Read only the head of a transcript: ``cwd`` / ``sessionId`` appear early."""
+    cwd, sid = "", default_sid
+    seen = 0
+    for obj in common.iter_jsonl(path):
+        seen += 1
+        if obj.get("cwd") and not cwd:
+            cwd = str(obj["cwd"])
+        if obj.get("sessionId"):
+            sid = str(obj["sessionId"])
+        if seen >= max_lines or (cwd and sid != default_sid):
+            break
+    return {"cwd": cwd, "session_id": sid}
+
+
+def recent_sessions(
+    base: Optional[Path] = None,
+    *,
+    since_epoch: float,
+    limit: int = 50,
+) -> List[Dict[str, Any]]:
+    """Transcripts written at/after ``since_epoch`` (newest first).
+
+    Only file metadata is read for the walk; the head of a candidate file is
+    parsed to recover ``cwd`` and ``sessionId``.
+    """
+    root = Path(base) if base else default_base()
+    if not root.exists():
+        return []
+    files: List[tuple] = []
+    for dirpath, _dirs, names in os.walk(root):
+        for name in names:
+            if not name.endswith(".jsonl"):
+                continue
+            path = Path(dirpath) / name
+            try:
+                mtime = path.stat().st_mtime
+            except OSError:
+                continue
+            if mtime >= since_epoch:
+                files.append((mtime, path))
+    files.sort(key=lambda item: item[0], reverse=True)
+
+    out: List[Dict[str, Any]] = []
+    for mtime, path in files[:limit]:
+        meta = _peek_meta(path, path.stem)
+        out.append(
+            {
+                "agent": AGENT,
+                "session_id": meta["session_id"],
+                "cwd": meta["cwd"],
+                "updated_at": iso(datetime.fromtimestamp(mtime, tz=timezone.utc)),
+                "epoch": mtime,
+            }
+        )
+    return out
 
 
 def collect(store, home: Optional[Path] = None, *, limit: int = 400) -> Dict[str, Any]:

@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from . import __version__
+from .attribution import resolve_source
 from .compiler import compile_project, consume_inbox, read_shadow_file
 from .daemon import Daemon, run_sync
 from .onboard import apply_init, apply_uninstall, inspect_agents
@@ -194,19 +195,28 @@ def cmd_sync(args) -> int:
 def cmd_write(args) -> int:
     store = _store(args)
     try:
-        proj = store.ensure_project(_cwd(args))
+        cwd = _cwd(args)
+        proj = store.ensure_project(cwd)
         text = " ".join(args.text).strip()
         if not text:
             print(bad("错误：正文为空"), file=sys.stderr)
             return 2
+        source_agent, source_session = resolve_source(
+            agent=args.agent,
+            session=getattr(args, "session", None),
+            cwd=cwd,
+            home=getattr(args, "home", None),
+            fallback="cli",
+        )
         res = store.write_fact(
             content=text,
-            project_id=proj["project_id"],
+            project_id=None if args.scope == "global" else proj["project_id"],
             scope=args.scope,
             kind=args.kind,
             evidence=args.evidence or "",
             confidence=args.confidence,
-            source_agent=args.agent or "cli",
+            source_agent=source_agent,
+            source_session=source_session,
             ttl_days=args.ttl,
             supersedes_id=args.replace,
         )
@@ -220,6 +230,8 @@ def cmd_write(args) -> int:
                   f" → {accent('#' + res['short_id'])}")
         else:
             print(ok("✓ 已写入") + f" {accent('#' + res['short_id'])}")
+        src = source_agent + (f"/{source_session[:8]}" if source_session else "")
+        print(_kv("来源", src))
         print(_kv("索引", f"{compiled['est_tokens']}/450 tokens · {compiled['facts']} 条 active"))
         return 0
     except KeyError as exc:
@@ -339,6 +351,23 @@ def _print_observe_report(report: Dict[str, Any]) -> None:
     print(bold("7 天观测对比"))
     print(_kv("分界线", report.get("baseline_cutoff_iso") or dim("未设置")))
     print(_kv("窗口", f"配置前后各 {report.get('window_days')} 天"))
+    excluded = report.get("excluded") or {}
+    print(
+        _kv(
+            "已排除",
+            f"{excluded.get('sessions', 0)} 个会话"
+            f"（其中触发读 {excluded.get('triggered_read', 0)} / "
+            f"写 {excluded.get('triggered_write', 0)}）",
+        )
+        + (dim("  · 当前含排除项") if report.get("include_excluded") else "")
+    )
+    if report.get("carry_over"):
+        print(
+            _kv(
+                "carry-over",
+                f"{report.get('carry_over')} 个会话（会话数计基线、触发计实测）",
+            )
+        )
     print()
     print(
         f"  {dim('指标'.ljust(14))} {dim('配置前基线'.rjust(12))} "
@@ -348,7 +377,8 @@ def _print_observe_report(report: Dict[str, Any]) -> None:
         ("会话数", "sessions", False),
         ("触发读记忆率", "trigger_read_rate", True),
         ("触发写记忆率", "trigger_write_rate", True),
-        ("代理准确率", "proxy_precision", True),
+        ("引用率", "cited_rate", True),
+        ("无纠偏率", "no_correction_rate", True),
         ("平均缓存命中率", "avg_cache_hit_rate", True),
     ]
     for label, key, pct in rows:
@@ -370,12 +400,19 @@ def _print_observe_report(report: Dict[str, Any]) -> None:
         f"wrong={a.get('audited_wrong', 0)})"
     )
     print(f"  {'人工核验准确率'.ljust(14)} {audit_line}")
+    print()
+    print(
+        dim(
+            "  口径：无纠偏率仅表示未出现纠偏用语，不代表准确；"
+            "引用率只认「读取之后引用当时已存在的事实」。"
+        )
+    )
     pending = report.get("pending_audit") or []
     if pending:
         print()
         print(bold("待人工复核") + dim(f"  （最近 {len(pending)} 条触发会话）"))
         for p in pending[:5]:
-            flags = "引用短ID" if p.get("cited_fact") else "未引用"
+            flags = "引用已存在事实" if p.get("cited_fact") else "未引用"
             flags += " · 有纠偏信号" if p.get("user_correction") else " · 无纠偏"
             print(
                 "  "
@@ -395,10 +432,12 @@ def cmd_observe(args) -> int:
 
     action = getattr(args, "observe_action", None)
     if not action:
-        print(bad("用法： smem observe start|run|audit"), file=sys.stderr)
+        print(bad("用法： smem observe start|run|audit|exclude"), file=sys.stderr)
         print(dim(f"  {PROG} observe start [--window 7]      锁定分界线并扫配置前基线"))
-        print(dim(f"  {PROG} observe run [--save]            增量扫描并打印对比"))
+        print(dim(f"  {PROG} observe run [--save] [--rescan] 增量扫描并打印对比"))
+        print(dim(f"  {PROG} observe run --include-excluded  含测试/开发会话的口径"))
         print(dim(f"  {PROG} observe audit <id> --label correct|wrong|na"))
+        print(dim(f"  {PROG} observe exclude --session <id> | --cwd-prefix <path> | --list | --clear"))
         return 2
 
     store = _store(args)
@@ -416,7 +455,8 @@ def cmd_observe(args) -> int:
                 store, home=args.home, window_days=info["window_days"]
             )
             print(_kv("本次扫描", f"{scan['events']['total']} 会话"
-                                   f"（基线 {scan['events']['baseline']} / 实测 {scan['events']['active']}）"))
+                                   f"（基线 {scan['events']['baseline']} / 实测 {scan['events']['active']}）"
+                                   f" · 已排除 {scan['excluded']['sessions']}"))
             for err in scan.get("errors") or []:
                 print(bad("  ! " + err))
             print()
@@ -424,11 +464,20 @@ def cmd_observe(args) -> int:
             return 0
 
         if action == "run":
-            scan = observe_mod.scan_sessions(store, home=args.home, window_days=args.window)
-            report = observe_mod.build_report(store)
+            rescan = bool(getattr(args, "rescan", False))
+            include_excluded = bool(getattr(args, "include_excluded", False))
+            scan = observe_mod.scan_sessions(
+                store, home=args.home, window_days=args.window, rescan=rescan
+            )
+            report = observe_mod.build_report(
+                store, include_excluded=include_excluded
+            )
+            extra = f" · 已排除 {scan['excluded']['sessions']}"
+            if rescan:
+                extra += f" · 重判 {scan['rescanned']} 条"
             print(bold("本次扫描") + dim(f"  {scan['events']['total']} 会话 "
                                         f"(基线 {scan['events']['baseline']} / "
-                                        f"实测 {scan['events']['active']})"))
+                                        f"实测 {scan['events']['active']})" + extra))
             for err in scan.get("errors") or []:
                 print(bad("  ! " + err))
             print()
@@ -437,6 +486,56 @@ def cmd_observe(args) -> int:
                 path = observe_mod.export_report(report)
                 print()
                 print(ok("✓ 日报已写入 ") + accent(path))
+            return 0
+
+        if action == "exclude":
+            if getattr(args, "list", False):
+                rules = observe_mod.exclusion_rules(store)
+                report = observe_mod.build_report(store)
+                excluded = report.get("excluded") or {}
+                print(bold("观测排除规则"))
+                print(_kv("显式会话", ", ".join(rules["session_ids"]) or dim("（无）")))
+                print(_kv("cwd 前缀", ", ".join(rules["cwd_prefixes"]) or dim("（无）")))
+                print(_kv("目录关键字", ", ".join(rules["cwd_keywords"]) or dim("（无）")))
+                print(_kv("系统临时目录", "启用" if rules["temp_dirs"] else "关闭"))
+                print(
+                    _kv(
+                        "命中事件",
+                        f"{excluded.get('sessions', 0)} 会话"
+                        f"（触发读 {excluded.get('triggered_read', 0)} / "
+                        f"写 {excluded.get('triggered_write', 0)}）",
+                    )
+                )
+                for item in excluded.get("sample") or []:
+                    print(
+                        "  "
+                        + accent(str(item.get("session_id"))[:8])
+                        + dim(
+                            f"  {item.get('agent')} · {item.get('day')} · "
+                            f"{item.get('exclude_reason')}"
+                        )
+                    )
+                return 0
+            if getattr(args, "clear", False):
+                res = observe_mod.clear_exclusions(store)
+                print(ok("✓ 已清空显式登记") + dim(f"  （重判 {res['changed']} 条事件）"))
+                return 0
+            session_ids = list(getattr(args, "session", None) or [])
+            prefixes = list(getattr(args, "cwd_prefix", None) or [])
+            if not session_ids and not prefixes:
+                print(
+                    bad("用法： smem observe exclude --session <id> | --cwd-prefix <path> "
+                        "| --list | --clear"),
+                    file=sys.stderr,
+                )
+                return 2
+            res = observe_mod.add_exclusions(
+                store, session_ids=session_ids, cwd_prefixes=prefixes
+            )
+            print(ok("✓ 已登记排除") + dim(f"  （重判 {res['changed']} 条事件）"))
+            print(_kv("显式会话", ", ".join(res["rules"]["session_ids"]) or dim("（无）")))
+            print(_kv("cwd 前缀", ", ".join(res["rules"]["cwd_prefixes"]) or dim("（无）")))
+            _print_observe_report(observe_mod.build_report(store))
             return 0
 
         if action == "audit":
@@ -486,7 +585,21 @@ def cmd_inspect(args) -> int:
         print(_kv("记忆", len(facts)))
         print(_kv("会话", len(sessions)))
         for f in facts[:10]:
-            print(f"  {accent('#' + f['fact_id'][:6])} {dim('[' + f['kind'] + ']')} {f['content'][:90]}")
+            src = " / ".join(
+                x
+                for x in (
+                    f.get("source_agent"),
+                    (f.get("source_session") or "")[:8],
+                )
+                if x
+            )
+            line = (
+                f"  {accent('#' + f['fact_id'][:6])} {dim('[' + f['kind'] + ']')} "
+                f"{f['content'][:90]}"
+            )
+            if src:
+                line += dim(f"  · 来源 {src}")
+            print(line)
         return 0
     finally:
         store.close()
@@ -562,7 +675,14 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--evidence", default=None, help="依据")
     sp.add_argument("--confidence", type=float, default=0.8)
     sp.add_argument("--ttl", type=int, default=None, help="过期天数")
-    sp.add_argument("--agent", default="cli", help="来源 Agent 名")
+    sp.add_argument(
+        "--agent", default=None,
+        help="来源 Agent 名（默认按 SMEM_AGENT → 最近会话 → cli 解析）",
+    )
+    sp.add_argument(
+        "--session", default=None,
+        help="来源会话 ID（默认按 SMEM_SESSION → 最近会话解析）",
+    )
     sp.set_defaults(func=cmd_write)
 
     sp = sub.add_parser("forget", parents=[common], help="废弃一条记忆")
@@ -585,7 +705,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     sp = sub.add_parser("observe", parents=[common], help="7 天触发率 / 准确率观测")
     sp.set_defaults(func=cmd_observe)
-    osp = sp.add_subparsers(dest="observe_action", metavar="<start|run|audit>")
+    osp = sp.add_subparsers(dest="observe_action", metavar="<start|run|audit|exclude>")
 
     o = osp.add_parser("start", parents=[common], help="锁定配置分界线并扫描配置前基线")
     o.add_argument("--window", type=int, default=7, help="窗口天数（默认 7）")
@@ -595,6 +715,21 @@ def build_parser() -> argparse.ArgumentParser:
     o = osp.add_parser("run", parents=[common], help="增量扫描并打印配置前后对比")
     o.add_argument("--window", type=int, default=None, help="临时覆盖窗口天数")
     o.add_argument("--save", action="store_true", help="落盘 Markdown 日报到数据目录 reports/")
+    o.add_argument(
+        "--include-excluded", action="store_true",
+        help="报表含测试/开发会话（默认排除）",
+    )
+    o.add_argument(
+        "--rescan", action="store_true",
+        help="按最新规则重判所有已有事件（幂等，不覆盖人工打标）",
+    )
+    o.set_defaults(func=cmd_observe)
+
+    o = osp.add_parser("exclude", parents=[common], help="登记/查看观测排除项（只打标不删数据）")
+    o.add_argument("--session", action="append", help="排除指定会话（可重复）")
+    o.add_argument("--cwd-prefix", action="append", help="排除 cwd 前缀（可重复）")
+    o.add_argument("--list", action="store_true", help="查看当前规则与命中数")
+    o.add_argument("--clear", action="store_true", help="清空显式登记的会话/前缀")
     o.set_defaults(func=cmd_observe)
 
     o = osp.add_parser("audit", parents=[common], help="人工抽样打标（correct / wrong / na）")
@@ -606,7 +741,71 @@ def build_parser() -> argparse.ArgumentParser:
     o.add_argument("--note", default=None, help="复核备注")
     o.set_defaults(func=cmd_observe)
 
+    sp = sub.add_parser("backfill", parents=[common], help="确定性历史记忆入库与目录卫生（零 LLM）")
+    sp.add_argument("--project-map", action="store_true", help="生成 ≤200 token 全局项目地图写入 global 层")
+    sp.add_argument("--positions", action="store_true", help="从历史会话提取每项目高频入口文件（只提路径）")
+    sp.add_argument("--repair", action="store_true", help="回填 project_id=NULL 孤儿会话并清理临时噪音项目")
+    sp.add_argument("--clean-conflicts", action="store_true", help="清理各项目 .agents/ 下的 *.remote-* 同步盘冲突副本")
+    sp.add_argument("--all", action="store_true", help="按序执行 repair + clean-conflicts + project-map + positions")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(func=cmd_backfill)
+
+    sp = sub.add_parser("archive", parents=[common], help="历史会话全量按月归档落盘")
+    sp.add_argument("--sessions", action="store_true", default=True, help="归档全部有效项目的会话到 .agents/sessions/archive/")
+    sp.add_argument("--inject-agents-md", action="store_true", help="同时将紧凑索引内联更新到各项目 AGENTS.md")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(func=cmd_archive)
+
     return p
+
+
+def cmd_backfill(args) -> int:
+    from . import backfill as bf
+
+    store = _store(args)
+    try:
+        do_all = bool(args.all) or not (
+            args.project_map or args.positions or args.repair or args.clean_conflicts
+        )
+        out: Dict[str, Any] = {}
+        if do_all or args.repair:
+            out["repair"] = bf.repair_orphan_digests(store, prune_noise_projects=True)
+        if do_all or args.clean_conflicts:
+            roots = [p["root"] for p in store.list_projects() if p.get("root")]
+            out["clean_conflicts"] = bf.clean_sync_conflicts(roots)
+        if do_all or args.project_map:
+            out["project_map"] = bf.backfill_project_map(store)
+        if do_all or args.positions:
+            out["positions"] = bf.backfill_positions(store)
+        if args.json:
+            print(json.dumps(out, ensure_ascii=False, indent=2))
+        else:
+            for k, v in out.items():
+                print(bold(k), json.dumps(v, ensure_ascii=False))
+        return 0
+    finally:
+        store.close()
+
+
+def cmd_archive(args) -> int:
+    from . import backfill as bf
+
+    store = _store(args)
+    try:
+        inject = bool(getattr(args, "inject_agents_md", False))
+        res = bf.archive_all_sessions(
+            store, sync_agents=inject, force_agents_sync=inject
+        )
+        if args.json:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        else:
+            print(
+                ok("✓ 归档完成")
+                + f" {res['projects_compiled']} 个项目 · {res['archived_sessions']} 条历史会话（跳过 {res['skipped']} 个无效/临时目录）"
+            )
+        return 0
+    finally:
+        store.close()
 
 
 def _cmd_restore(args) -> int:

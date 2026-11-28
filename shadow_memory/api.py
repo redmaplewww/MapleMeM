@@ -15,10 +15,19 @@ from typing import Any, Dict, Optional, Tuple
 from urllib.parse import parse_qs, urlparse
 
 from . import __version__
+from .attribution import resolve_source
 from .compiler import compile_project, consume_inbox, read_shadow_file
 from .daemon import Daemon, run_sync
 from .onboard import inspect_agents
-from .observe import audit_event, build_report, init_experiment, scan_sessions
+from .observe import (
+    add_exclusions,
+    audit_event,
+    build_report,
+    clear_exclusions,
+    exclusion_rules,
+    init_experiment,
+    scan_sessions,
+)
 from .store import Store
 
 DEFAULT_HOST = "127.0.0.1"
@@ -122,7 +131,23 @@ class Handler(BaseHTTPRequestHandler):
             elif path == "/api/agents":
                 self._json({"ok": True, "agents": inspect_agents(self.state.store, self.state.home)})
             elif path == "/api/observe":
-                self._json({"ok": True, **build_report(self.state.store)})
+                self._json(
+                    {
+                        "ok": True,
+                        **build_report(
+                            self.state.store,
+                            include_excluded=qs.get("include_excluded") == "1",
+                        ),
+                    }
+                )
+            elif path == "/api/observe/exclude":
+                self._json(
+                    {
+                        "ok": True,
+                        "rules": exclusion_rules(self.state.store),
+                        "report": build_report(self.state.store),
+                    }
+                )
             elif path.startswith("/api/facts/") and path.endswith("/chain"):
                 fid = path[len("/api/facts/") : -len("/chain")].strip("/")
                 self._json(self._api_chain(fid))
@@ -150,6 +175,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(self._api_consume(body))
             elif path == "/api/observe/scan":
                 self._json(self._api_observe_scan(body))
+            elif path == "/api/observe/exclude":
+                self._json(self._api_observe_exclude(body))
             elif path == "/api/observe/audit":
                 self._json(self._api_observe_audit(body))
             elif path.startswith("/api/facts/") and path.endswith("/forget"):
@@ -221,6 +248,18 @@ class Handler(BaseHTTPRequestHandler):
         if not project_id:
             proj = self.state.resolve_project(None)
             project_id = proj["project_id"] if proj else None
+
+        cwd = str(body.get("cwd") or body.get("root") or "")
+        if not cwd and project_id:
+            proj = store.get_project(project_id)
+            cwd = str((proj or {}).get("root") or "")
+        source_agent, source_session = resolve_source(
+            agent=str(body.get("source_agent") or ""),
+            session=str(body.get("source_session") or ""),
+            cwd=cwd,
+            home=self.state.home,
+            fallback="web",
+        )
         result = store.write_fact(
             content=str(content),
             project_id=project_id,
@@ -228,7 +267,8 @@ class Handler(BaseHTTPRequestHandler):
             kind=str(body.get("kind") or "fact"),
             evidence=str(body.get("evidence") or ""),
             confidence=float(body.get("confidence") or 0.8),
-            source_agent=str(body.get("source_agent") or "web"),
+            source_agent=source_agent,
+            source_session=source_session,
             supersedes_id=body.get("supersedes_id") or body.get("replace") or None,
             ttl_days=body.get("ttl_days"),
         )
@@ -313,8 +353,37 @@ class Handler(BaseHTTPRequestHandler):
                 window_days=window_days or 7,
                 reset=True,
             )
-        scan = scan_sessions(store, home=self.state.home, window_days=window_days)
-        return {"ok": True, "scan": scan, "report": build_report(store)}
+        scan = scan_sessions(
+            store,
+            home=self.state.home,
+            window_days=window_days,
+            rescan=bool(body.get("rescan")),
+        )
+        return {
+            "ok": True,
+            "scan": scan,
+            "report": build_report(
+                store, include_excluded=bool(body.get("include_excluded"))
+            ),
+        }
+
+    def _api_observe_exclude(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        store = self.state.store
+        if body.get("clear"):
+            res = clear_exclusions(store)
+        else:
+            raw_ids = body.get("session_ids") or body.get("session_id") or []
+            raw_prefixes = body.get("cwd_prefixes") or body.get("cwd_prefix") or []
+            if isinstance(raw_ids, str):
+                raw_ids = [raw_ids]
+            if isinstance(raw_prefixes, str):
+                raw_prefixes = [raw_prefixes]
+            ids = [str(x) for x in raw_ids if str(x).strip()]
+            prefixes = [str(x) for x in raw_prefixes if str(x).strip()]
+            if not ids and not prefixes:
+                raise ValueError("session_ids / cwd_prefixes (or clear) required")
+            res = add_exclusions(store, session_ids=ids, cwd_prefixes=prefixes)
+        return {"ok": True, **res, "report": build_report(store)}
 
     def _api_observe_audit(self, body: Dict[str, Any]) -> Dict[str, Any]:
         session_id = str(body.get("session_id") or "").strip()

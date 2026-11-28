@@ -599,9 +599,17 @@ def test_cli_uses_env_home(env, capsys, monkeypatch):
 def test_python_m_shadow_memory_help():
     env = dict(os.environ)
     env["PYTHONPATH"] = str(REPO_ROOT) + os.pathsep + env.get("PYTHONPATH", "")
+    env["PYTHONUTF8"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
     proc = subprocess.run(
         [sys.executable, "-m", "shadow_memory", "--help"],
-        cwd=str(REPO_ROOT), env=env, capture_output=True, text=True, timeout=90,
+        cwd=str(REPO_ROOT),
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=90,
     )
     assert proc.returncode == 0, proc.stderr
     assert "shadow-memory" in proc.stdout

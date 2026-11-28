@@ -184,15 +184,27 @@ def test_different_facts_not_merged(store, proj):
 
 
 def test_merge_keeps_longer_content_and_evidence(store, proj):
-    a = store.write_fact(content="数据库必须开启 WAL", project_id=proj["project_id"], evidence="会议结论")
-    store.write_fact(
-        content="数据库必须开启 WAL 模式",
+    # P0-4: threshold raised to 0.95; only near-identical strings merge, and both phrasings stay in evidence
+    a = store.write_fact(
+        content="所有后端数据库必须统一开启 SQLite WAL 日志模式以确保并发安全",
+        project_id=proj["project_id"],
+        evidence="会议结论",
+    )
+    b = store.write_fact(
+        content="所有后端数据库必须统一开启 SQLite WAL 日志模式以确保并发安全。",
         project_id=proj["project_id"],
         evidence="压测数据",
     )
+    assert b["status"] == "merged"
     fact = store.get_fact(a["fact_id"])
-    assert "WAL 模式" in fact["content"]
     assert "会议结论" in fact["evidence"] and "压测数据" in fact["evidence"]
+    assert "确保并发安全。" in fact["evidence"]
+
+    # Semantically different sentences sharing many bigrams must NOT merge under 0.95
+    c1 = store.write_fact(content="缓存方案采用 Redis 6379 集群模式", project_id=proj["project_id"])
+    c2 = store.write_fact(content="缓存方案采用 SQLite 本地文件模式", project_id=proj["project_id"])
+    assert c1["status"] == "created" and c2["status"] == "created"
+    assert c1["fact_id"] != c2["fact_id"]
 
 
 def test_force_new_skips_dedupe(store, proj):

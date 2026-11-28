@@ -333,8 +333,9 @@ pre.src{margin:0;padding:12px;border:1px solid var(--line);border-radius:6px;bac
           <table>
             <thead><tr>
               <th style="width:82px">日期</th><th style="width:58px">阶段</th><th style="width:48px">会话</th>
-              <th style="width:66px">触发读</th><th style="width:66px">触发写</th>
-              <th style="width:66px">准确率</th><th style="width:66px">缓存</th>
+              <th style="width:52px">活跃</th><th style="width:52px">读</th><th style="width:52px">写</th>
+              <th style="width:60px">引用率</th><th style="width:66px">无纠偏率</th>
+              <th style="width:60px">缓存</th>
             </tr></thead>
             <tbody id="obsDaily"></tbody>
           </table>
@@ -456,11 +457,13 @@ async function loadFacts(){
   const body=$("factsBody"); body.innerHTML="";
   for(const f of S.facts){
     const tr = el("tr","row"+(S.selectedFact===f.fact_id?" sel":""));
+    const src = (f.source_agent||"—") +
+      (f.source_session ? (" / "+String(f.source_session).slice(0,8)) : "");
     tr.innerHTML =
       '<td class="id">#'+esc(f.fact_id.slice(0,6))+'</td>'+
       '<td>'+kindChip(f.kind)+'</td>'+
       '<td><div class="clip" title="'+esc(f.content)+'">'+esc(f.content)+'</div></td>'+
-      '<td class="mono">'+esc(f.source_agent||"—")+'</td>'+
+      '<td class="mono">'+esc(src)+'</td>'+
       '<td class="mono">'+esc((f.updated_at||"").slice(5,16).replace("T"," "))+'</td>'+
       '<td>'+stateDot(f.status)+'</td>';
     tr.onclick = ()=>{ S.selectedFact=f.fact_id; showFact(f.fact_id); markRow(tr); };
@@ -554,7 +557,8 @@ function renderObserve(r){
     ? ("分界线 "+String(r.baseline_cutoff_iso).replace("T"," ").replace("Z",""))
     : "未设置分界线";
   $("obsRange").textContent = "窗口 ±"+(r.window_days||7)+" 天 · 基线 "+(b.sessions||0)+
-    " 会话 / 实测 "+(a.sessions||0)+" 会话";
+    " 会话 / 实测 "+(a.sessions||0)+" 会话"+
+    " · 已排除 "+((r.excluded&&r.excluded.sessions)||0)+" 会话";
   $("obsMetrics").innerHTML =
     obsRow("会话数", obsNum(b.sessions||0), obsNum(a.sessions||0),
            obsDelta(b.sessions||0, a.sessions||0, false)) +
@@ -562,8 +566,10 @@ function renderObserve(r){
            obsDelta(b.trigger_read_rate, a.trigger_read_rate, true)) +
     obsRow("触发写记忆率", obsPct(b.trigger_write_rate), obsPct(a.trigger_write_rate),
            obsDelta(b.trigger_write_rate, a.trigger_write_rate, true)) +
-    obsRow("代理准确率", obsPct(b.proxy_precision), obsPct(a.proxy_precision),
-           obsDelta(b.proxy_precision, a.proxy_precision, true)) +
+    obsRow("引用率", obsPct(b.cited_rate), obsPct(a.cited_rate),
+           obsDelta(b.cited_rate, a.cited_rate, true)) +
+    obsRow("无纠偏率", obsPct(b.no_correction_rate), obsPct(a.no_correction_rate),
+           obsDelta(b.no_correction_rate, a.no_correction_rate, true)) +
     obsRow("人工核验",
            b.audited_count ? (obsPct(b.audited_precision)+" ("+b.audited_count+")") : "—",
            a.audited_count ? (obsPct(a.audited_precision)+" ("+a.audited_count+")") : "—", "—") +
@@ -577,14 +583,16 @@ function renderObserve(r){
     tr.innerHTML = '<td class="mono">'+esc(d.date)+'</td>'+
       '<td>'+esc(d.period==="baseline"?"配置前":"配置后")+'</td>'+
       '<td class="mono">'+esc(d.sessions)+'</td>'+
-      '<td class="mono">'+obsPct(d.trigger_read_rate)+'</td>'+
-      '<td class="mono">'+obsPct(d.trigger_write_rate)+'</td>'+
-      '<td class="mono">'+obsPct(d.proxy_precision)+'</td>'+
+      '<td class="mono">'+esc(d.active_sessions||0)+'</td>'+
+      '<td class="mono">'+esc(d.triggered_read||0)+'</td>'+
+      '<td class="mono">'+esc(d.triggered_write||0)+'</td>'+
+      '<td class="mono">'+obsPct(d.cited_rate)+'</td>'+
+      '<td class="mono">'+obsPct(d.no_correction_rate)+'</td>'+
       '<td class="mono">'+obsPct(d.avg_cache_hit_rate)+'</td>';
     db.appendChild(tr);
   }
   if(!daily.length){
-    db.innerHTML = '<tr><td colspan="7" style="color:var(--fg-faint)">'+
+    db.innerHTML = '<tr><td colspan="9" style="color:var(--fg-faint)">'+
       '暂无观测数据，点右上「立即扫描观测」</td></tr>';
   }
 
@@ -593,7 +601,7 @@ function renderObserve(r){
   for(const p of pending){
     const row = el("div","agent-row");
     const left = el("div");
-    const flags = (p.cited_fact ? "引用短ID" : "未引用") + " · " +
+    const flags = (p.cited_fact ? "引用已存在事实" : "未引用") + " · " +
                   (p.user_correction ? "有纠偏信号" : "无纠偏");
     left.innerHTML = '<div style="font-size:11.5px">'+esc(p.agent)+' · '+
       '<span class="mono">'+esc(String(p.session_id).slice(0,12))+'</span></div>'+

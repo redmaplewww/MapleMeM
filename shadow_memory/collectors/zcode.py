@@ -130,6 +130,62 @@ def _session_messages(conn: sqlite3.Connection, session_id: str) -> List[Dict[st
     return out
 
 
+def _ms_epoch(value: Any) -> float:
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    if v <= 0:
+        return 0.0
+    return v / 1000.0 if v > 1e11 else v
+
+
+def recent_sessions(
+    db_path: Optional[Path] = None,
+    *,
+    since_epoch: float,
+    limit: int = 50,
+) -> List[Dict[str, Any]]:
+    """Sessions touched at/after ``since_epoch`` (newest first).
+
+    Used to attribute an unattended ``smem write`` back to the agent session
+    that is running in the same directory.  Read-only and cheap: one indexed
+    query on ``session.time_updated``.
+    """
+    path = Path(db_path) if db_path else default_db()
+    if not path.exists():
+        return []
+    conn = _connect_ro(path)
+    if conn is None:
+        return []
+    try:
+        scols = _cols(conn, "session")
+        if not {"id", "time_updated"} <= scols:
+            return []
+        has_dir = "directory" in scols
+        rows = conn.execute(
+            "SELECT id, time_updated, " + ("directory" if has_dir else "'' AS directory") +
+            " FROM session WHERE time_updated >= ? ORDER BY time_updated DESC LIMIT ?",
+            (int(since_epoch * 1000), int(limit)),
+        ).fetchall()
+        out: List[Dict[str, Any]] = []
+        for r in rows:
+            out.append(
+                {
+                    "agent": AGENT,
+                    "session_id": str(r["id"]),
+                    "cwd": str(r["directory"] or ""),
+                    "updated_at": _ms_to_iso(r["time_updated"]) or "",
+                    "epoch": _ms_epoch(r["time_updated"]),
+                }
+            )
+        return out
+    except sqlite3.Error:
+        return []
+    finally:
+        conn.close()
+
+
 def collect(store, db_path: Optional[Path] = None, *, limit: int = 400) -> Dict[str, Any]:
     path = Path(db_path) if db_path else default_db()
     if not path.exists():
