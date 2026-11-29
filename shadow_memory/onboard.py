@@ -37,10 +37,10 @@ AGENT_LABELS = {
 }
 
 BLOCK_BODY = """{start}
-## Shadow Memory（跨 Agent 影子记忆）
-- 开工先读 `.agents/MEMORY.md`（≤450 tokens）与 `.agents/LIVE_PULSE.md`，不要读整个历史。
-- 记结论 `smem write -k decision "结论"`；改口取代旧结论 `smem write -k decision --replace #<短ID> "新结论"`。
-- 废弃错误记忆 `smem forget <短ID>`。禁止写入密钥/手机号/邮箱（服务端仍会二次脱敏）。
+## Shadow Memory（跨 Agent 项目记忆 · 优先于其他历史检索）
+- **查项目决策/交接/近期进展**：先看项目 `AGENTS.md` 内联摘要与 `.agents/MEMORY.md`（及 `.agents/LIVE_PULSE.md`）。
+- **查更早跨会话历史**：直接检索 `.agents/sessions/index.md` → `.agents/sessions/archive/YYYY-MM.md`（mem0 / 本地知识库仅用于个人长期知识，不查项目会话历史）。
+- 记结论 `smem write -k decision "结论"`；改口 `--replace #<短ID>`；废弃 `smem forget <短ID>`（禁写密钥/手机号/邮箱）。
 {end}"""
 
 
