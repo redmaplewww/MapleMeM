@@ -173,9 +173,31 @@ def cmd_uninstall(args) -> int:
                 print(_kv("", dim("backup → " + r["backup"])))
         else:
             print(_kv(r["agent"], dim("无变化")))
+    if getattr(args, "clean_projects", False):
+        from .compiler import remove_agents_block
+        store = _store(args)
+        try:
+            cleaned = 0
+            for p in store.list_projects():
+                root = p.get("root") or ""
+                if not root or not Path(root).is_dir():
+                    continue
+                if dry:
+                    am = Path(root) / "AGENTS.md"
+                    if am.exists() and "<!-- shadow-memory-index:start -->" in am.read_text(encoding="utf-8", errors="replace"):
+                        print(_kv("project", f"{ok('remove-block')}  {dim(str(am))}"))
+                        cleaned += 1
+                else:
+                    res = remove_agents_block(Path(root))
+                    if res.get("changed"):
+                        print(_kv("project", f"{ok(res['action'])}  {dim(res['path'])}"))
+                        cleaned += 1
+            print(_kv("项目受控块", f"{'预计清理' if dry else '已清理'} {cleaned} 个项目"))
+        finally:
+            store.close()
     if dry:
         print()
-        print(dim("这是 dry-run。确认无误后运行： ") + accent(f"{PROG} uninstall --yes"))
+        print(dim("这是 dry-run。确认无误后运行： ") + accent(f"{PROG} uninstall --yes" + (" --clean-projects" if getattr(args, "clean_projects", False) else "")))
     else:
         print()
         print(ok("✓ 已卸载，受控块已移除。"))
@@ -241,18 +263,36 @@ def cmd_write(args) -> int:
         store.close()
 
 
+def _recompile_after_fact(store: Store, fact: Optional[Dict[str, Any]]) -> None:
+    if not fact:
+        return
+    pid = fact.get("project_id")
+    if pid:
+        proj = store.get_project(pid)
+        if proj and Path(proj.get("root") or "").is_dir():
+            compile_project(store, proj, force_agents_sync=True)
+        return
+    # global scope: recompile all valid existing projects
+    from .backfill import is_noise_project_path
+    for proj in store.list_projects():
+        root = proj.get("root") or ""
+        if not root or is_noise_project_path(root) or not Path(root).is_dir():
+            continue
+        try:
+            compile_project(store, proj, force_agents_sync=True)
+        except Exception:
+            continue
+
+
 def cmd_forget(args) -> int:
     store = _store(args)
     try:
         fact = store.get_fact(args.fact_id)
         res = store.forget_fact(args.fact_id, args.reason or "")
-        if fact and fact.get("project_id"):
-            proj = store.get_project(fact["project_id"])
-            if proj:
-                compile_project(store, proj, force_agents_sync=True)
+        _recompile_after_fact(store, fact)
         print(ok("✓ 已废弃") + f" {accent('#' + res['short_id'])}"
               + (dim(f"  原因：{args.reason}") if args.reason else ""))
-        print(dim(f"  恢复： {PROG}  (Web 查看页点『恢复』，或 POST /api/facts/{res['short_id']}/restore)"))
+        print(dim(f"  恢复： {PROG} restore {res['short_id']}"))
         return 0
     except KeyError as exc:
         print(bad("错误：" + str(exc)), file=sys.stderr)
@@ -261,12 +301,25 @@ def cmd_forget(args) -> int:
         store.close()
 
 
+def _probe_daemon(port: int = 17820) -> Optional[Dict[str, Any]]:
+    import urllib.request
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/status", timeout=0.4) as resp:
+            if resp.status == 200:
+                return json.loads(resp.read().decode("utf-8"))
+    except Exception:
+        return None
+    return None
+
+
 def cmd_status(args) -> int:
     store = _store(args)
     try:
         counts = store.counts()
         projects = store.list_projects()
-        print(bold(f"shadow-memory {__version__}"))
+        live = _probe_daemon(17820)
+        print(bold(f"MapleMeM (shadow-memory) {__version__}"))
+        print(_kv("守护服务", ok("运行中 · http://127.0.0.1:17820/") if live else warn("未运行（可用 smem start 启动）")))
         print(_kv("数据库", str(store.path)))
         print(_kv("数据目录", str(Path(store.path).parent)))
         print(_kv("FTS5", "可用" if getattr(store, "fts_enabled", False) else dim("不可用（降级 LIKE）")))
@@ -644,6 +697,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     sp = sub.add_parser("uninstall", parents=[common], help="移除受控块（默认 dry-run）")
     sp.add_argument("--yes", "-y", action="store_true", help="实际移除（否则只预览）")
+    sp.add_argument("--clean-projects", action="store_true", help="同时清理所有纳管项目根目录 AGENTS.md 的受控块")
     sp.add_argument("--agent", action="append", help="只处理指定 Agent（可重复）")
     sp.set_defaults(func=cmd_uninstall)
 
@@ -698,6 +752,31 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--json", action="store_true")
     sp.set_defaults(func=cmd_status)
 
+    sp = sub.add_parser("search", parents=[common], help="搜索记忆（支持中英文、全局与已废弃记录）")
+    sp.add_argument("query", nargs="*", help="搜索关键词")
+    sp.add_argument("--cwd", default=None, help="限定项目目录（默认全部）")
+    sp.add_argument("--scope", default="all", choices=["all", "project", "global"])
+    sp.add_argument("-k", "--kind", default=None, help="按类型筛选")
+    sp.add_argument("--status", default="active", choices=["active", "forgotten", "superseded", "expired", "all"])
+    sp.add_argument("--limit", type=int, default=30)
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(func=cmd_search)
+
+    sp = sub.add_parser("list", parents=[common], help="列出记忆（含查已废弃短 ID 便于 restore）")
+    sp.add_argument("--cwd", default=None, help="限定项目目录（默认全部）")
+    sp.add_argument("--scope", default="all", choices=["all", "project", "global"])
+    sp.add_argument("-k", "--kind", default=None, help="按类型筛选")
+    sp.add_argument("--status", default="active", choices=["active", "forgotten", "superseded", "expired", "all"])
+    sp.add_argument("--limit", type=int, default=30)
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(func=cmd_list)
+
+    sp = sub.add_parser("ignore", parents=[common], help="管理不写入 AGENTS.md 受控块的项目忽略表")
+    sp.add_argument("path", nargs="?", default=None, help="要忽略或移除的项目目录路径")
+    sp.add_argument("--remove", action="store_true", help="从忽略表中移除该目录")
+    sp.add_argument("--list", action="store_true", help="列出当前已忽略目录")
+    sp.set_defaults(func=cmd_ignore)
+
     sp = sub.add_parser("inspect", parents=[common], help="查看当前项目编译结果")
     sp.add_argument("--cwd", default=None)
     sp.add_argument("--file", default=None, help="直接打印某个影子文件")
@@ -746,6 +825,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--positions", action="store_true", help="从历史会话提取每项目高频入口文件（只提路径）")
     sp.add_argument("--repair", action="store_true", help="回填 project_id=NULL 孤儿会话并清理临时噪音项目")
     sp.add_argument("--clean-conflicts", action="store_true", help="清理各项目 .agents/ 下的 *.remote-* 同步盘冲突副本")
+    sp.add_argument("--full-history", action="store_true", help="突破默认 400 条采集上限，全量回填本机全部历史会话")
     sp.add_argument("--all", action="store_true", help="按序执行 repair + clean-conflicts + project-map + positions")
     sp.add_argument("--json", action="store_true")
     sp.set_defaults(func=cmd_backfill)
@@ -761,13 +841,17 @@ def build_parser() -> argparse.ArgumentParser:
 
 def cmd_backfill(args) -> int:
     from . import backfill as bf
+    from .collectors import collect_all
 
     store = _store(args)
     try:
         do_all = bool(args.all) or not (
-            args.project_map or args.positions or args.repair or args.clean_conflicts
+            args.project_map or args.positions or args.repair or args.clean_conflicts or args.full_history
         )
         out: Dict[str, Any] = {}
+        if args.full_history:
+            home = Path(args.home) if getattr(args, "home", None) else None
+            out["collect_full"] = collect_all(store, home=home, limit=100_000)
         if do_all or args.repair:
             out["repair"] = bf.repair_orphan_digests(store, prune_noise_projects=True)
         if do_all or args.clean_conflicts:
@@ -808,15 +892,92 @@ def cmd_archive(args) -> int:
         store.close()
 
 
+def _print_facts_table(facts: List[Dict[str, Any]], as_json: bool = False) -> None:
+    if as_json:
+        print(json.dumps({"count": len(facts), "facts": facts}, ensure_ascii=False, indent=2))
+        return
+    if not facts:
+        print(dim("（没有匹配的记忆）"))
+        return
+    for f in facts:
+        sc = "全局" if f.get("scope") == "global" else "项目"
+        st = f.get("status") or "active"
+        st_txt = "" if st == "active" else f" ({st})"
+        src = f.get("source_agent") or "—"
+        print(
+            f"  {accent('#' + f['fact_id'][:6])} {dim('[' + sc + '/' + str(f.get('kind')) + st_txt + ']')} "
+            f"{str(f.get('content') or '')[:120]}  {dim('· ' + src)}"
+        )
+
+
+def _query_facts_cli(args, query: Optional[str]) -> int:
+    store = _store(args)
+    try:
+        pid = None
+        if getattr(args, "cwd", None):
+            proj = store.find_project_by_root(os.path.abspath(args.cwd))
+            pid = proj["project_id"] if proj else "__none__"
+        scope = None if args.scope == "all" else args.scope
+        status = None if args.status == "all" else args.status
+        facts = store.search_facts(
+            q=query or None,
+            project_id=pid if pid != "__none__" else None,
+            scope=scope,
+            kind=args.kind or None,
+            status=status,
+            limit=args.limit,
+            include_expired=(args.status in ("expired", "all")),
+        )
+        if pid == "__none__":
+            facts = []
+        _print_facts_table(facts, as_json=bool(args.json))
+        return 0
+    finally:
+        store.close()
+
+
+def cmd_search(args) -> int:
+    q = " ".join(args.query or []).strip()
+    return _query_facts_cli(args, q)
+
+
+def cmd_list(args) -> int:
+    return _query_facts_cli(args, None)
+
+
+def cmd_ignore(args) -> int:
+    from .backfill import load_ignored_roots, save_ignored_roots, _norm
+    store = _store(args)
+    try:
+        roots = load_ignored_roots(store.path)
+        if args.list or not args.path:
+            print(bold("已忽略 AGENTS.md 写入的项目"))
+            if not roots:
+                print(dim("  （无）"))
+            for r in roots:
+                print("  " + r)
+            return 0
+        target = os.path.abspath(args.path)
+        if args.remove:
+            nt = _norm(target)
+            updated = [r for r in roots if _norm(r) != nt]
+            save_ignored_roots(store.path, updated)
+            print(ok("✓ 已移出忽略表") + f"  {target}")
+        else:
+            roots.append(target)
+            save_ignored_roots(store.path, roots)
+            print(ok("✓ 已加入忽略表（不再自动改写其 AGENTS.md）") + f"  {target}")
+        return 0
+    finally:
+        store.close()
+
+
 def _cmd_restore(args) -> int:
     store = _store(args)
     try:
         res = store.restore_fact(args.fact_id)
         fact = store.get_fact(res["fact_id"])
-        if fact and fact.get("project_id"):
-            proj = store.get_project(fact["project_id"])
-            if proj:
-                compile_project(store, proj, force_agents_sync=True)
+        _recompile_after_fact(store, fact)
         print(ok("✓ 已恢复") + f" {accent('#' + res['short_id'])} (status={res['status']})")
         return 0
     except KeyError as exc:

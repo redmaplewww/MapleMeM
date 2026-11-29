@@ -136,12 +136,17 @@ def collect(store, home: Optional[Path] = None, *, limit: int = 400) -> Dict[str
         digest = common.extract_digest(
             parsed["messages"], cwd or None, fallback_title=parsed["summary"] or path.stem
         )
+        try:
+            updated = iso(datetime.fromtimestamp(path.stat().st_mtime, tz=timezone.utc))
+        except OSError:
+            updated = None
         store.upsert_session_digest(
             agent=AGENT,
             session_id=parsed["session_id"] or path.stem,
             project_id=project_id,
             cwd=cwd,
             digest_source=str(path),
+            updated_at=updated,
             **digest,
         )
         count += 1
