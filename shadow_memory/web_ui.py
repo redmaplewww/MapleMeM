@@ -7,7 +7,7 @@ HTML = r"""<!DOCTYPE html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>shadow-memory · 影子记忆工作台</title>
+<title>MapleMeM · 跨 Agent 影子记忆工作台</title>
 <style>
 :root{
   --bg:#0b0e14; --panel:#11161f; --panel-2:#151b26; --line:#1f2733;
@@ -195,7 +195,11 @@ pre.src{margin:0;padding:12px;border:1px solid var(--line);border-radius:6px;bac
 .toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
 .toast.err{border-color:rgba(239,68,68,.5);color:var(--bad)}
 @media (max-width:1180px){.app{grid-template-columns:210px minmax(0,1fr) 300px}}
-@media (max-width:920px){.app{grid-template-columns:200px minmax(0,1fr)}.inspector{display:none}}
+@media (max-width:920px){
+  .app{grid-template-columns:190px minmax(0,1fr)}
+  .inspector{display:none;position:fixed;top:0;right:0;bottom:0;width:min(380px,92vw);z-index:35;box-shadow:-12px 0 40px rgba(0,0,0,.45)}
+  .inspector.open{display:flex}
+}
 </style>
 </head>
 <body>
@@ -203,7 +207,7 @@ pre.src{margin:0;padding:12px;border:1px solid var(--line);border-radius:6px;bac
   <!-- ============ LEFT ============ -->
   <aside class="sidebar">
     <div class="brand">
-      <h1><span class="logo"></span>shadow-memory</h1>
+      <h1><span class="logo"></span>MapleMeM</h1>
       <div class="sub" id="ver">v0.1.0 · 127.0.0.1</div>
     </div>
     <div class="status-row"><span class="dot off" id="liveDot"></span><span id="liveTxt">连接中…</span></div>
@@ -230,6 +234,11 @@ pre.src{margin:0;padding:12px;border:1px solid var(--line);border-radius:6px;bac
     <section class="panel" id="panel-facts">
       <div class="toolbar">
         <input class="grow" id="q" placeholder="搜索记忆（中英文均可，FTS5 全文检索）">
+        <select id="fScope">
+          <option value="">全部范围</option>
+          <option value="project">仅项目</option>
+          <option value="global">仅全局</option>
+        </select>
         <select id="fKind">
           <option value="">全部类型</option>
           <option value="constraint">constraint</option>
@@ -275,8 +284,11 @@ pre.src{margin:0;padding:12px;border:1px solid var(--line);border-radius:6px;bac
       <div class="toolbar">
         <div class="file-switch" id="fileSwitch">
           <button class="btn sm active" data-file="MEMORY.md">MEMORY.md</button>
+          <button class="btn sm" data-file="MAP.md">MAP.md</button>
+          <button class="btn sm" data-file="AGENTS.md">AGENTS.md</button>
           <button class="btn sm" data-file="decisions.md">decisions.md</button>
           <button class="btn sm" data-file="LIVE_PULSE.md">LIVE_PULSE.md</button>
+          <button class="btn sm" data-file="sessions/index.md">sessions/index.md</button>
           <button class="btn sm" data-file="inbox.processed.jsonl">inbox.processed.jsonl</button>
         </div>
         <div class="grow"></div>
@@ -364,7 +376,13 @@ pre.src{margin:0;padding:12px;border:1px solid var(--line);border-radius:6px;bac
     <h3>记一条记忆</h3>
     <label>正文</label>
     <textarea id="mContent" placeholder="一句话结论，≤200 字为宜"></textarea>
-    <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
+    <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:10px">
+      <div><label>范围</label>
+        <select id="mScope">
+          <option value="project">当前项目</option>
+          <option value="global">全局（global）</option>
+        </select>
+      </div>
       <div><label>类型</label>
         <select id="mKind">
           <option value="decision">decision</option>
@@ -448,6 +466,7 @@ async function loadFacts(){
   const p = new URLSearchParams();
   if(S.projectId) p.set("project_id", S.projectId);
   if($("q").value.trim()) p.set("q", $("q").value.trim());
+  if($("fScope") && $("fScope").value) p.set("scope", $("fScope").value);
   if($("fKind").value) p.set("kind", $("fKind").value);
   if($("fStatus").value) p.set("status", $("fStatus").value);
   p.set("limit","300");
@@ -510,12 +529,21 @@ async function loadShadow(){
   try{
     const d = await api("/api/shadow?"+p.toString());
     $("shadowSrc").textContent = d.exists ? d.content : "（尚未生成：点「立即重编译」）";
-    const budget = 450;
-    $("budgetName").textContent = S.shadowFile;
-    $("budgetVal").textContent = (d.est_tokens||0)+" / "+budget+" tokens";
-    const pct = Math.min(100, Math.round((d.est_tokens||0)/budget*100));
-    const fill=$("budgetFill"); fill.style.width=pct+"%";
-    fill.className = "fill"+(pct>100?" bad":(pct>85?" warn":""));
+    const isMap = S.shadowFile === "MAP.md";
+    const isBudgeted = S.shadowFile === "MEMORY.md" || isMap;
+    const budget = isMap ? 1500 : 450;
+    const pname = d.project_name ? (" · " + d.project_name) : "";
+    $("budgetName").textContent = S.shadowFile + pname;
+    if (isBudgeted) {
+      $("budgetVal").textContent = (d.est_tokens||0)+" / "+budget+" tokens";
+      const pct = Math.min(100, Math.round((d.est_tokens||0)/budget*100));
+      const fill=$("budgetFill"); fill.style.width=pct+"%";
+      fill.className = "fill"+(pct>100?" bad":(pct>85?" warn":""));
+      $("budgetBox").querySelector(".bar").style.display = "";
+    } else {
+      $("budgetVal").textContent = (d.est_tokens||0)+" tokens（无 450 上限）";
+      $("budgetBox").querySelector(".bar").style.display = "none";
+    }
   }catch(e){ $("shadowSrc").textContent = "读取失败："+e.message; }
 }
 
@@ -633,12 +661,15 @@ async function obsAudit(sid, label){
 }
 
 /* ---------- inspector ---------- */
+function openInsp(){ document.querySelector(".inspector")?.classList.add("open"); }
 function clearInsp(){
+  document.querySelector(".inspector")?.classList.remove("open");
   $("inspTitle").textContent="检查器";
   $("inspBody").innerHTML='<div class="empty-hint">点击左侧记忆行查看完整正文与<b>版本演进链</b>；<br>点击会话行查看摘要、末轮结论与涉及文件。</div>';
   S.selectedFact=null;
 }
 async function showFact(fid){
+  openInsp();
   $("inspTitle").textContent="记忆详情";
   $("inspBody").innerHTML='<div class="empty-hint">加载中…</div>';
   try{
@@ -696,6 +727,7 @@ async function toggleForget(f){
 async function showSession(key){
   const s = S.sessions.find(x=>x.session_key===key);
   if(!s){ toast("会话不在当前列表",true); return; }
+  openInsp();
   $("inspTitle").textContent="会话详情";
   const body=$("inspBody"); body.innerHTML="";
   addField(body,"标题",s.clean_title||"(未命名)");
@@ -711,12 +743,23 @@ async function showSession(key){
   (s.touched_files||[]).forEach(p=>fl.appendChild(el("span","file-chip",p)));
   if(!(s.touched_files||[]).length) fl.appendChild(el("span","mono",'（无）'));
   box.appendChild(fl); body.appendChild(box);
+  const acts = el("div","actions");
+  const bDec = el("button","btn sm primary","转为决策记忆");
+  bDec.onclick = ()=>openModal(null, { kind:"decision", content:(s.outcome||s.summary||s.clean_title||"").slice(0,220), evidence:"会话 "+s.agent+"/"+s.session_id });
+  const bHan = el("button","btn sm","转为交接记忆");
+  bHan.onclick = ()=>openModal(null, { kind:"handoff", content:(s.next_steps||s.outcome||s.clean_title||"").slice(0,220), evidence:"会话 "+s.agent+"/"+s.session_id });
+  acts.append(bDec, bHan);
+  body.appendChild(acts);
 }
 
 /* ---------- modal ---------- */
-function openModal(replace){
+function openModal(replace, preset){
   $("mask").classList.add("show");
-  $("mContent").value=""; $("mEvidence").value="";
+  const p = preset || {};
+  $("mContent").value = p.content || "";
+  $("mEvidence").value = p.evidence || "";
+  if ($("mKind") && p.kind) $("mKind").value = p.kind;
+  if ($("mScope")) $("mScope").value = p.scope || (S.projectId ? "project" : "global");
   $("mReplace").value = replace? ("#"+replace.slice(0,6)) : "";
   setTimeout(()=>$("mContent").focus(),30);
 }
@@ -724,10 +767,11 @@ function closeModal(){ $("mask").classList.remove("show"); }
 async function saveModal(){
   const content=$("mContent").value.trim();
   if(!content){ toast("正文不能为空",true); return; }
+  const scope = $("mScope") ? $("mScope").value : "project";
   try{
     const d = await api("/api/facts",{method:"POST",body:JSON.stringify({
-      content, kind:$("mKind").value, evidence:$("mEvidence").value.trim(),
-      project_id:S.projectId||undefined,
+      content, kind:$("mKind").value, scope, evidence:$("mEvidence").value.trim(),
+      project_id: scope==="global" ? undefined : (S.projectId||undefined),
       supersedes_id:$("mReplace").value.trim()||undefined
     })});
     closeModal();
@@ -764,6 +808,7 @@ document.querySelectorAll(".tab").forEach(t=>t.onclick=()=>switchTab(t.dataset.t
 
 let qTimer=null;
 $("q").oninput = ()=>{ clearTimeout(qTimer); qTimer=setTimeout(()=>loadFacts().catch(e=>toast(e.message,true)),220); };
+if ($("fScope")) $("fScope").onchange = ()=>loadFacts().catch(e=>toast(e.message,true));
 $("fKind").onchange = ()=>loadFacts().catch(e=>toast(e.message,true));
 $("fStatus").onchange = ()=>loadFacts().catch(e=>toast(e.message,true));
 $("btnWrite").onclick = ()=>openModal(null);

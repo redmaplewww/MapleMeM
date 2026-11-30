@@ -310,7 +310,7 @@ def test_p0_3_monthly_archive_holds_all_sessions_while_index_stays_bounded(store
     assert out["est_tokens"] <= C.DEFAULT_INDEX_BUDGET * 1.35
     sessions_dir = Path(out["files"]["sessions"])
     idx = (sessions_dir / "index.md").read_text(encoding="utf-8")
-    assert "共 40 条历史会话" in idx
+    assert "共 40 条主会话" in idx
     archive_files = list((sessions_dir / "archive").glob("*.md"))
     assert archive_files
     combined = "\n".join(f.read_text(encoding="utf-8") for f in archive_files)

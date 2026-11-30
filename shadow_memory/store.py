@@ -171,6 +171,32 @@ def similarity(a: str, b: str) -> float:
     return len(A & B) / len(A | B)
 
 
+_SLUG_RX = re.compile(r"[^a-z0-9]+")
+
+
+def safe_slug(value: str, *, max_chars: int = 60) -> str:
+    """Filesystem-safe topic slug; non-ASCII input falls back to a content hash."""
+    raw = (value or "").strip().lower()
+    slug = _SLUG_RX.sub("-", raw).strip("-")
+    slug = slug[:max_chars].strip("-")
+    if not slug:
+        slug = "topic-" + hashlib.sha1((value or "").encode("utf-8")).hexdigest()[:8]
+    return slug
+
+
+def _clean_key_file(raw: str) -> str:
+    """Drop prose/punctuation accidentally glued onto an extracted path."""
+    text = str(raw or "").strip()
+    for sep in ("`", "：", "（", "，", "；", ";", ",", ")", "]", "}"):
+        idx = text.find(sep)
+        if idx >= 0:
+            text = text[:idx]
+    text = text.strip().strip("`'\"()[]{}<>《》，。；：、！？ ")
+    if not text or re.fullmatch(r"[A-Za-z]:[\\/]?", text):
+        return ""
+    return text
+
+
 SCHEMA_VERSION = 2
 
 _SCHEMA = """
@@ -258,6 +284,26 @@ CREATE TABLE IF NOT EXISTS observe_config (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
+
+-- L1/L2 progressive-disclosure ledger: one row per business module.
+-- ``body_md`` is the full L2 card; ``one_liner`` is what L1 MAP.md carries.
+CREATE TABLE IF NOT EXISTS memory_topic (
+    topic_id      TEXT PRIMARY KEY,
+    project_id    TEXT NOT NULL,
+    slug          TEXT NOT NULL,
+    title         TEXT NOT NULL,
+    category      TEXT NOT NULL DEFAULT 'topic',
+    one_liner     TEXT NOT NULL,
+    body_md       TEXT NOT NULL DEFAULT '',
+    superseded_md TEXT DEFAULT '',
+    key_files     TEXT DEFAULT '[]',
+    source_refs   TEXT DEFAULT '[]',
+    source_kind   TEXT DEFAULT 'session',
+    priority      INTEGER DEFAULT 50,
+    status        TEXT NOT NULL DEFAULT 'active',
+    updated_at    TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_topic_project ON memory_topic(project_id, status);
 """
 
 _FTS_SCHEMA = """
@@ -820,6 +866,36 @@ class Store:
             out.append(d)
         return out
 
+    def list_sessions_for_root(
+        self, project_id: str, root: str, limit: int = 100000
+    ) -> List[Dict[str, Any]]:
+        """Digests for one project **and** every session executed under its tree.
+
+        A workspace such as ``F:\\Zcode\\工业一体机`` hosts many sub-repos, so
+        ``session_digest.project_id`` alone would miss most of its history.
+        """
+        root_abs = os.path.abspath(str(root))
+        patterns = [root_abs + os.sep + "%"]
+        if "\\" in root_abs:
+            patterns.append(root_abs.replace("\\", "/") + "/%")
+        elif "/" in root_abs:
+            patterns.append(root_abs.replace("/", "\\") + "\\%")
+        rows = self._conn.execute(
+            "SELECT * FROM session_digest WHERE project_id=? OR cwd LIKE ? OR cwd LIKE ? "
+            "ORDER BY updated_at DESC LIMIT ?",
+            (project_id, patterns[0], patterns[1], int(limit)),
+        ).fetchall()
+        out = []
+        for r in rows:
+            d = dict(r)
+            try:
+                d["touched_files"] = json.loads(d.get("touched_files") or "[]")
+            except (ValueError, TypeError):
+                d["touched_files"] = []
+            d["age_seconds"] = age_seconds(d.get("updated_at"))
+            out.append(d)
+        return out
+
     def get_session(self, session_key: str) -> Optional[Dict[str, Any]]:
         r = self._conn.execute(
             "SELECT * FROM session_digest WHERE session_key=?", (session_key,)
@@ -842,6 +918,154 @@ class Store:
         else:
             row = self._conn.execute("SELECT MAX(updated_at) FROM session_digest").fetchone()
         return age_seconds(row[0] if row else None)
+
+    def session_cwds(self, session_id: str) -> List[str]:
+        """Known working directories for one agent session id (deduped)."""
+        if not session_id:
+            return []
+        rows = self._conn.execute(
+            "SELECT DISTINCT cwd FROM session_digest WHERE session_id=? AND COALESCE(cwd,'')<>''",
+            (session_id,),
+        ).fetchall()
+        return [r["cwd"] for r in rows]
+
+    # -- memory topics (L1 MAP.md / L2 topics/*.md) -------------------------
+
+    def _decode_topic_row(self, r: sqlite3.Row) -> Dict[str, Any]:
+        d = dict(r)
+        for col in ("key_files", "source_refs"):
+            try:
+                val = json.loads(d.get(col) or "[]")
+            except (ValueError, TypeError):
+                val = []
+            d[col] = val if isinstance(val, list) else []
+        return d
+
+    def upsert_topic(
+        self,
+        *,
+        project_id: str,
+        slug: str,
+        title: str,
+        one_liner: str,
+        category: str = "topic",
+        body_md: str = "",
+        superseded_md: str = "",
+        key_files: Optional[List[str]] = None,
+        source_refs: Optional[List[str]] = None,
+        source_kind: str = "session",
+        priority: int = 50,
+        status: str = "active",
+    ) -> Dict[str, Any]:
+        """Create or refresh one module card. All free text is redacted here."""
+        if not project_id:
+            raise ValueError("project_id must not be empty")
+        title = redact((title or "").strip())
+        one_liner = redact((one_liner or "").strip())
+        if not title or not one_liner:
+            raise ValueError("topic title and one_liner must not be empty")
+        slug = safe_slug(slug or title)
+        body_md = redact(body_md or "")
+        superseded_md = redact(superseded_md or "")
+        files: List[str] = []
+        for raw in key_files or []:
+            clean = _clean_key_file(str(raw))
+            if clean and clean not in files:
+                files.append(redact(clean))
+        files = files[:12]
+        refs = [str(s).strip() for s in (source_refs or []) if str(s).strip()][:50]
+        now = iso()
+        with self._write_lock:
+            row = self._conn.execute(
+                "SELECT topic_id FROM memory_topic WHERE project_id=? AND slug=? "
+                "ORDER BY CASE WHEN status='active' THEN 0 ELSE 1 END, updated_at DESC LIMIT 1",
+                (project_id, slug),
+            ).fetchone()
+            payload = {
+                "project_id": project_id,
+                "slug": slug,
+                "title": title,
+                "category": str(category or "topic"),
+                "one_liner": one_liner,
+                "body_md": body_md,
+                "superseded_md": superseded_md,
+                "key_files": json.dumps(files, ensure_ascii=False),
+                "source_refs": json.dumps(refs, ensure_ascii=False),
+                "source_kind": str(source_kind or "session"),
+                "priority": int(priority),
+                "status": str(status or "active"),
+                "updated_at": now,
+            }
+            if row:
+                topic_id = row["topic_id"]
+                sets = ", ".join(f"{k}=?" for k in payload)
+                self._conn.execute(
+                    f"UPDATE memory_topic SET {sets} WHERE topic_id=?",
+                    tuple(payload.values()) + (topic_id,),
+                )
+            else:
+                topic_id = uuid.uuid4().hex[:16]
+                cols = ("topic_id",) + tuple(payload)
+                self._conn.execute(
+                    f"INSERT INTO memory_topic({', '.join(cols)}) "
+                    f"VALUES ({', '.join('?' for _ in cols)})",
+                    (topic_id,) + tuple(payload.values()),
+                )
+        return {"topic_id": topic_id, **{**payload, "key_files": files, "source_refs": refs}}
+
+    def list_topics(
+        self,
+        project_id: str,
+        status: Optional[str] = "active",
+    ) -> List[Dict[str, Any]]:
+        if status in (None, "", "all"):
+            rows = self._conn.execute(
+                "SELECT * FROM memory_topic WHERE project_id=? "
+                "ORDER BY priority DESC, updated_at DESC, slug",
+                (project_id,),
+            ).fetchall()
+        else:
+            rows = self._conn.execute(
+                "SELECT * FROM memory_topic WHERE project_id=? AND status=? "
+                "ORDER BY priority DESC, updated_at DESC, slug",
+                (project_id, status),
+            ).fetchall()
+        return [self._decode_topic_row(r) for r in rows]
+
+    def find_topic(self, project_id: str, slug: str) -> Optional[Dict[str, Any]]:
+        row = self._conn.execute(
+            "SELECT * FROM memory_topic WHERE project_id=? AND slug=? "
+            "ORDER BY CASE WHEN status='active' THEN 0 ELSE 1 END, updated_at DESC LIMIT 1",
+            (project_id, slug),
+        ).fetchone()
+        return self._decode_topic_row(row) if row else None
+
+    def delete_project_topics(self, project_id: str) -> int:
+        with self._write_lock:
+            cur = self._conn.execute(
+                "DELETE FROM memory_topic WHERE project_id=?", (project_id,)
+            )
+        return int(cur.rowcount or 0)
+
+    def demote_stale_handoffs(
+        self,
+        project_id: Optional[str] = None,
+        max_age_days: int = 7,
+    ) -> int:
+        """Expire handoff/todo facts older than ``max_age_days`` so L0 stays fresh."""
+        cutoff = iso(utcnow() - timedelta(days=max(0, int(max_age_days))))
+        now = iso()
+        sql = (
+            "UPDATE memory_fact SET status=?, updated_at=? "
+            "WHERE status='active' AND kind IN ('handoff','todo') AND created_at < ?"
+        )
+        params: List[Any] = [STATUS_EXPIRED, now, cutoff]
+        if project_id:
+            sql += " AND project_id=?"
+            params.append(project_id)
+        with self._write_lock:
+            cur = self._conn.execute(sql, tuple(params))
+        return int(cur.rowcount or 0)
 
     # -- observe ledger -----------------------------------------------------
 

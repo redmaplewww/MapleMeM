@@ -15,6 +15,7 @@ Zero LLM calls, zero fabricated conclusions:
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import tempfile
@@ -361,6 +362,48 @@ def backfill_positions(
         "skipped": skipped,
         "items": items,
     }
+
+
+def _ignore_file(db_path: str | Path) -> Path:
+    return Path(db_path).parent / "ignored_projects.json"
+
+
+def load_ignored_roots(db_path: str | Path) -> List[str]:
+    fp = _ignore_file(db_path)
+    if not fp.exists():
+        return []
+    try:
+        data = json.loads(fp.read_text(encoding="utf-8"))
+        if isinstance(data, list):
+            return [str(x).strip() for x in data if str(x).strip()]
+    except (OSError, ValueError):
+        pass
+    return []
+
+
+def save_ignored_roots(db_path: str | Path, roots: Sequence[str]) -> List[str]:
+    seen: set = set()
+    cleaned: List[str] = []
+    for r in roots:
+        n = _norm(str(r))
+        if n and n not in seen:
+            seen.add(n)
+            cleaned.append(str(Path(str(r)).resolve()) if os.path.exists(str(r)) else str(r))
+    fp = _ignore_file(db_path)
+    fp.parent.mkdir(parents=True, exist_ok=True)
+    fp.write_text(json.dumps(cleaned, ensure_ascii=False, indent=2), encoding="utf-8")
+    return cleaned
+
+
+def is_ignored_root(root: str | Path, db_path: str | Path) -> bool:
+    nr = _norm(str(root))
+    if not nr:
+        return False
+    for ig in load_ignored_roots(db_path):
+        ni = _norm(ig)
+        if ni and (nr == ni or nr.startswith(ni + os.sep)):
+            return True
+    return False
 
 
 def archive_all_sessions(

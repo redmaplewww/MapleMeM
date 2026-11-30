@@ -204,16 +204,32 @@ def collect(store, db_path: Optional[Path] = None, *, limit: int = 400) -> Dict[
         order = "time_updated" if "time_updated" in scols else "rowid"
         select_cols = [
             c
-            for c in ("id", "title", "directory", "time_created", "time_updated")
+            for c in ("id", "parent_id", "title", "directory", "time_created", "time_updated", "time_deleted")
             if c in scols
         ]
+        where = "WHERE time_deleted IS NULL" if "time_deleted" in scols else ""
         sessions = conn.execute(
-            f"SELECT {', '.join(select_cols)} FROM session ORDER BY {order} DESC LIMIT ?",
+            f"SELECT {', '.join(select_cols)} FROM session {where} ORDER BY {order} DESC LIMIT ?",
             (int(limit),),
         ).fetchall()
 
-        count = 0
+        # Partition main sessions vs subagent child sessions so subagents are
+        # folded into their parent's touched_files rather than polluting archives.
+        main_rows = []
+        children_by_parent: Dict[str, List[Any]] = {}
+        folded_subagents = 0
         for s in sessions:
+            sid = str(s["id"] or "")
+            parent_id = str(s["parent_id"] or "") if "parent_id" in s.keys() else ""
+            if parent_id or sid.startswith("sess_subagent_"):
+                folded_subagents += 1
+                if parent_id:
+                    children_by_parent.setdefault(parent_id, []).append(s)
+                continue
+            main_rows.append(s)
+
+        count = 0
+        for s in main_rows:
             sid = s["id"]
             messages = _session_messages(conn, sid)
             if not messages:
@@ -223,6 +239,24 @@ def collect(store, db_path: Optional[Path] = None, *, limit: int = 400) -> Dict[
             digest = common.extract_digest(
                 messages, cwd or None, fallback_title=(s["title"] if "title" in s.keys() else "") or ""
             )
+            # Fold clean touched_files from direct child subagent sessions
+            if sid in children_by_parent:
+                merged_files = list(digest.get("touched_files") or [])
+                seen_f = {f.lower() for f in merged_files}
+                for child in children_by_parent[sid][:12]:
+                    cmsgs = _session_messages(conn, child["id"])
+                    if not cmsgs:
+                        continue
+                    tail_txt = cmsgs[-1].get("content") or ""
+                    for fp in common.extract_paths(tail_txt, cwd or None, limit=8, strip_code_blocks=False):
+                        if fp.lower() not in seen_f:
+                            seen_f.add(fp.lower())
+                            merged_files.append(fp)
+                            if len(merged_files) >= 25:
+                                break
+                    if len(merged_files) >= 25:
+                        break
+                digest["touched_files"] = merged_files
             updated = _ms_to_iso(s["time_updated"] if "time_updated" in s.keys() else None)
             store.upsert_session_digest(
                 agent=AGENT,
@@ -234,7 +268,12 @@ def collect(store, db_path: Optional[Path] = None, *, limit: int = 400) -> Dict[
                 **digest,
             )
             count += 1
-        return {"agent": AGENT, "count": count, "scanned": len(sessions)}
+        return {
+            "agent": AGENT,
+            "count": count,
+            "scanned": len(sessions),
+            "folded_subagents": folded_subagents,
+        }
     except sqlite3.Error as exc:  # pragma: no cover - defensive
         return {"agent": AGENT, "count": 0, "error": str(exc)}
     finally:

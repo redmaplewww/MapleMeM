@@ -139,12 +139,23 @@ def collect(store, home: Optional[Path] = None, *, limit: int = 400) -> Dict[str
     files.sort(key=lambda p: p.stat().st_mtime if p.exists() else 0, reverse=True)
 
     count = 0
+    skipped_noise = 0
     for path in files[:limit]:
         try:
             parsed = _parse_file(path)
         except Exception:  # pragma: no cover
             continue
         if not parsed["messages"]:
+            continue
+        # Skip internal guardian/approval/micro-split rollouts
+        first_txt = " ".join(str(m.get("content") or "")[:240] for m in parsed["messages"][:2])
+        last_txt = str(parsed["messages"][-1].get("content") or "").strip()
+        if (
+            "You are judging one planned coding-agent action" in first_txt
+            or (last_txt.startswith('{"kept":') and len(last_txt) < 80)
+            or (last_txt.startswith('{"risk_level":') and '"outcome":' in last_txt)
+        ):
+            skipped_noise += 1
             continue
         cwd = parsed["cwd"] or ""
         project = store.ensure_project(cwd) if cwd and os.path.isdir(cwd) else None

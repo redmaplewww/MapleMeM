@@ -219,9 +219,11 @@ class Handler(BaseHTTPRequestHandler):
     def _api_facts(self, qs: Dict[str, str]) -> Dict[str, Any]:
         store = self.state.store
         status = qs.get("status") or None
+        scope = qs.get("scope") or None
         facts = store.search_facts(
             q=qs.get("q") or None,
             project_id=qs.get("project_id") or None,
+            scope=scope,
             kind=qs.get("kind") or None,
             status=status,
             limit=int(qs.get("limit") or 200),
@@ -242,10 +244,11 @@ class Handler(BaseHTTPRequestHandler):
         content = body.get("content") or body.get("text")
         if not content or not str(content).strip():
             raise ValueError("content required")
-        project_id = body.get("project_id") or None
-        if not project_id and body.get("root"):
+        scope = str(body.get("scope") or "project")
+        project_id = None if scope == "global" else (body.get("project_id") or None)
+        if scope != "global" and not project_id and body.get("root"):
             project_id = store.ensure_project(body["root"])["project_id"]
-        if not project_id:
+        if scope != "global" and not project_id:
             proj = self.state.resolve_project(None)
             project_id = proj["project_id"] if proj else None
 
@@ -253,17 +256,23 @@ class Handler(BaseHTTPRequestHandler):
         if not cwd and project_id:
             proj = store.get_project(project_id)
             cwd = str((proj or {}).get("root") or "")
-        source_agent, source_session = resolve_source(
-            agent=str(body.get("source_agent") or ""),
-            session=str(body.get("source_session") or ""),
-            cwd=cwd,
-            home=self.state.home,
-            fallback="web",
-        )
+        explicit_agent = str(body.get("source_agent") or "").strip()
+        if explicit_agent:
+            source_agent, source_session = resolve_source(
+                agent=explicit_agent,
+                session=str(body.get("source_session") or ""),
+                cwd=cwd,
+                home=self.state.home,
+                fallback="web",
+            )
+        else:
+            # Web UI 手写记忆默认归因 user，避免误标成最近 15 分钟跑过的 Agent 会话
+            source_agent = "user"
+            source_session = str(body.get("source_session") or "")
         result = store.write_fact(
             content=str(content),
             project_id=project_id,
-            scope=str(body.get("scope") or "project"),
+            scope=scope,
             kind=str(body.get("kind") or "fact"),
             evidence=str(body.get("evidence") or ""),
             confidence=float(body.get("confidence") or 0.8),
@@ -310,10 +319,16 @@ class Handler(BaseHTTPRequestHandler):
     def _api_shadow(self, qs: Dict[str, str]) -> Dict[str, Any]:
         proj = self.state.resolve_project(qs.get("project_id"))
         if not proj:
-            raise ValueError("project_id required (multiple projects)")
+            # 默认“全部项目”视角自动选取最近活跃且存在的项目，不再直接报错
+            for cand in self.state.store.list_projects():
+                if cand.get("root") and Path(cand["root"]).is_dir():
+                    proj = cand
+                    break
+        if not proj:
+            raise ValueError("project_id required (no valid projects)")
         filename = qs.get("file") or "MEMORY.md"
         data = read_shadow_file(Path(proj["root"]), filename)
-        return {"ok": True, "project_id": proj["project_id"], **data}
+        return {"ok": True, "project_id": proj["project_id"], "project_name": proj.get("name"), **data}
 
     def _api_sync(self, body: Dict[str, Any]) -> Dict[str, Any]:
         store = self.state.store
@@ -397,15 +412,25 @@ class Handler(BaseHTTPRequestHandler):
         )
 
     def _recompile(self, project_id: Optional[str]) -> None:
-        if not project_id:
+        if project_id:
+            proj = self.state.store.get_project(project_id)
+            if not proj:
+                return
+            try:
+                compile_project(self.state.store, proj, force_agents_sync=True)
+            except Exception:  # pragma: no cover - never fail a write over a render
+                pass
             return
-        proj = self.state.store.get_project(project_id)
-        if not proj:
-            return
-        try:
-            compile_project(self.state.store, proj, force_agents_sync=True)
-        except Exception:  # pragma: no cover - never fail a write over a render
-            pass
+        # global scope: recompile all valid existing non-noise projects
+        from .backfill import is_noise_project_path
+        for proj in self.state.store.list_projects():
+            root = proj.get("root") or ""
+            if not root or is_noise_project_path(root) or not Path(root).is_dir():
+                continue
+            try:
+                compile_project(self.state.store, proj, force_agents_sync=True)
+            except Exception:  # pragma: no cover
+                continue
 
 
 def create_server(

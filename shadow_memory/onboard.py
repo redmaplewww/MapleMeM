@@ -37,9 +37,9 @@ AGENT_LABELS = {
 }
 
 BLOCK_BODY = """{start}
-## Shadow Memory（跨 Agent 项目记忆 · 优先于其他历史检索）
-- **查项目决策/交接/近期进展**：先看项目 `AGENTS.md` 内联摘要与 `.agents/MEMORY.md`（及 `.agents/LIVE_PULSE.md`）。
-- **查更早跨会话历史**：直接检索 `.agents/sessions/index.md` → `.agents/sessions/archive/YYYY-MM.md`（mem0 / 本地知识库仅用于个人长期知识，不查项目会话历史）。
+## Shadow Memory（0/1 跳渐进披露 · 禁盲搜）
+- 查历史结论/文档/坑点：先看 `AGENTS.md` 内联「模块速查」；一句够答直接回，需细节直接用原生 `Read` 读对应 `.agents/topics/<slug>.md`（禁起 `Bash ls/cat/find` 探 `.agents/`，溢出模块见 `.agents/MAP.md`）。
+- 问「之前/当时」等历史结论且卡片已覆盖（含会话 ID 与已核验路径）时，直接据卡片作答并注明出处；仅当需核实现行代码变更时再定点 `Read` 源码。
 - 记结论 `smem write -k decision "结论"`；改口 `--replace #<短ID>`；废弃 `smem forget <短ID>`（禁写密钥/手机号/邮箱）。
 {end}"""
 

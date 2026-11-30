@@ -16,7 +16,7 @@ from .attribution import resolve_source
 from .compiler import compile_project, consume_inbox, read_shadow_file
 from .daemon import Daemon, run_sync
 from .onboard import apply_init, apply_uninstall, inspect_agents
-from .store import Store, resolve_db_path, resolve_home
+from .store import Store, resolve_db_path, resolve_home, safe_slug
 
 PROG = "smem"
 
@@ -621,6 +621,146 @@ def cmd_observe(args) -> int:
         store.close()
 
 
+def cmd_distill(args) -> int:
+    """四层沉淀：原生收编 → 模块压缩 → 缺口蒸馏 → 编译 L0/L1/L2。"""
+    from . import distill as distill_mod
+    from .compiler import compile_project
+
+    store = _store(args)
+    try:
+        if args.all:
+            from .backfill import is_ignored_root, is_noise_project_path
+            from .native_ingest import _inside, _norm_root
+
+            all_projs = store.list_projects()
+            if not all_projs:
+                print(bad("错误：还没有任何项目，先 CD 到项目目录跑 smem sync"), file=sys.stderr)
+                return 2
+            real = [
+                p for p in all_projs
+                if p.get("root")
+                and Path(p["root"]).is_dir()
+                and not is_noise_project_path(p["root"])
+                and not is_ignored_root(Path(p["root"]), store.path)
+            ]
+            if real:
+                norms = [(p, _norm_root(p["root"])) for p in real]
+                projects = [
+                    p for p, nr in norms
+                    if not any(qr != nr and _inside(nr, qr) for _q, qr in norms)
+                ]
+            else:
+                # Fallback for isolated tmp_path unit tests where all roots live under %TEMP%
+                projects = [p for p in all_projs if p.get("root") and Path(p["root"]).is_dir()] or all_projs
+        else:
+            root = os.path.abspath(getattr(args, "cwd", None) or os.getcwd())
+            projects = [store.ensure_project(root)]
+
+        pilot = Path(args.pilot_dir).expanduser() if args.pilot_dir else None
+        home = getattr(args, "home", None)
+        entries: List[Dict[str, Any]] = []
+        for proj in projects:
+            demoted = store.demote_stale_handoffs(proj["project_id"])
+            stats = distill_mod.distill_project_topics(
+                store,
+                proj,
+                home=home,
+                max_topics=int(args.max_topics),
+                use_llm=not bool(args.no_llm),
+            )
+            shadow_root = None
+            if pilot is not None:
+                shadow_root = (
+                    pilot
+                    if not args.all
+                    else pilot / safe_slug(str(proj.get("name") or "project"))
+                )
+            compiled = compile_project(
+                store,
+                proj,
+                force_agents_sync=True,
+                shadow_root=shadow_root,
+            )
+            entry = dict(stats)
+            entry.update(
+                {
+                    "demoted_handoffs": demoted,
+                    "topics_active": int(compiled.get("topics_active") or 0),
+                    "map_md_tokens": int(compiled.get("map_md_tokens") or 0),
+                    "agents_block_tokens": int(compiled.get("agents_block_tokens") or 0),
+                    "pilot_dir": str(shadow_root) if shadow_root else "",
+                    "map_path": str((compiled.get("files") or {}).get("map") or ""),
+                    "warnings": list(stats.get("warnings") or []),
+                }
+            )
+            entries.append(entry)
+
+        totals = {
+            "native_cards_ingested": sum(e["native_cards_ingested"] for e in entries),
+            "sessions_distilled": sum(e["sessions_distilled"] for e in entries),
+            "sessions_skipped_covered": sum(e["sessions_skipped_covered"] for e in entries),
+            "topics_active": sum(e["topics_active"] for e in entries),
+            "map_md_tokens": sum(e["map_md_tokens"] for e in entries),
+            "agents_block_tokens": max((e["agents_block_tokens"] for e in entries), default=0),
+            "llm_calls": sum(e["llm_calls"] for e in entries),
+            "llm_input_tokens": sum(e["llm_input_tokens"] for e in entries),
+            "llm_output_tokens": sum(e["llm_output_tokens"] for e in entries),
+            "projects": len(entries),
+        }
+        payload = {"ok": True, "totals": totals, "projects": entries}
+
+        if args.json:
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+            return 0
+
+        for e in entries:
+            print(bold(f"沉淀 · {e.get('project') or e.get('project_id')}"))
+            print(_kv("原生卡收编", e["native_cards_ingested"]))
+            print(_kv("模块主题", f"{e['topics_active']} 个（本次压缩 {e['native_topics']}）"))
+            print(
+                _kv(
+                    "缺口会话",
+                    f"蒸馏 {e['sessions_distilled']} · "
+                    f"已覆盖跳过 {e['sessions_skipped_covered']} · "
+                    f"过短跳过 {e['sessions_skipped_short']}",
+                )
+            )
+            print(_kv("过期交接降级", e["demoted_handoffs"]))
+            print(
+                _kv(
+                    "Token 预算",
+                    f"MAP.md {e['map_md_tokens']}/1500 · "
+                    f"AGENTS.md 块 {e['agents_block_tokens']}/380",
+                )
+            )
+            print(
+                _kv(
+                    "LLM",
+                    f"{e['llm_calls']} 次调用 · 输入 {e['llm_input_tokens']} / "
+                    f"输出 {e['llm_output_tokens']} tokens",
+                )
+            )
+            if e["pilot_dir"]:
+                print(_kv("隔离输出", e["pilot_dir"]))
+            for w in e["warnings"][:5]:
+                print(bad("  ! " + str(w)))
+            print()
+        print(
+            ok("✓ 完成")
+            + dim(
+                f"  {totals['projects']} 个项目 · "
+                f"{totals['native_cards_ingested']} 原生卡 · "
+                f"{totals['topics_active']} 个模块"
+            )
+        )
+        return 0
+    except (KeyError, ValueError, OSError) as exc:
+        print(bad("错误：" + str(exc)), file=sys.stderr)
+        return 2
+    finally:
+        store.close()
+
+
 def cmd_inspect(args) -> int:
     store = _store(args)
     try:
@@ -835,6 +975,18 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--inject-agents-md", action="store_true", help="同时将紧凑索引内联更新到各项目 AGENTS.md")
     sp.add_argument("--json", action="store_true")
     sp.set_defaults(func=cmd_archive)
+
+    sp = sub.add_parser(
+        "distill", parents=[common],
+        help="四层沉淀：原生卡收编 + 模块压缩 + 缺口会话蒸馏",
+    )
+    sp.add_argument("--cwd", default=None, help="项目根目录（默认当前目录）")
+    sp.add_argument("--all", action="store_true", help="对所有已知项目执行")
+    sp.add_argument("--pilot-dir", default=None, help="隔离输出目录（不写真实项目）")
+    sp.add_argument("--no-llm", action="store_true", help="离线确定性回退（不发起网络请求）")
+    sp.add_argument("--max-topics", type=int, default=10, help="模块数上限（默认 10）")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(func=cmd_distill)
 
     return p
 

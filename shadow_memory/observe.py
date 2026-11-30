@@ -83,6 +83,8 @@ PERIOD_LABELS = {BASELINE: "配置前基线", ACTIVE: "配置后实测"}
 # Paths that only exist because shadow-memory was installed.  Matched after
 # normalising ``\`` → ``/`` and lower-casing, so Windows and POSIX both hit.
 READ_MARKERS = (
+    ".agents/map.md",
+    ".agents/topics/",
     ".agents/memory.md",
     ".agents/decisions.md",
     ".agents/live_pulse.md",

@@ -13,7 +13,8 @@
 | | |
 |---|---|
 | **零第三方依赖** | 只用 Python 3.10+ 标准库（`sqlite3` / `http.server` / `re` / `argparse`…）。`pip install -e .` 或 `python -m shadow_memory` 秒起，Windows / macOS / Linux 通用。 |
-| **不花 Token 就能采集** | Claude Code / Codex / ZCode 的会话由正则 + 结构化解析提取（标题、末轮结论、涉及文件、未完事项），**不调用任何大模型**。 |
+| **不花双份 Token** | 零 Token 直接收编 ZCode 原生记忆卡与 Codex `MEMORY.md` / `rollout_summaries/*.md`（按 `originSessionId` / `thread_id` 自动跳过已覆盖会话），仅对缺口主会话做低成本模块蒸馏；无凭据或离线时自动退化为确定性聚类。 |
+| **0/1 跳极速召回** | `AGENTS.md` 内联 ≤12 条模块一句话速查（浅层问题 **0 次工具调用**直答，深层细节 **1 次原生 `Read`** 直达 `.agents/topics/<slug>.md`），工作区关键文件路径编译期自动核验。 |
 | **写入即脱敏** | 所有记忆与归档流水落库前先过 `redact.py`：`sk-` / `ghp_` / `AKIA` / Bearer / JWT / 私钥块 / 手机号 / 邮箱 / 身份证 一律打码。 |
 | **本机封闭** | HTTP 只绑 `127.0.0.1:17820`，无外链 CDN、无遥测、断网可用。 |
 | **缓存安全** | 会话活跃（180s 内）时**不**改 `AGENTS.md`，避免打断宿主的 prompt 缓存；内容没变绝不碰 `mtime`。 |
@@ -102,7 +103,8 @@ smem restore 63bd40                         # 误删可恢复（Web 页也有按
 | `smem init [--yes] [--create-missing] [--agent codex]` | 接入 Agent，默认 dry-run |
 | `smem uninstall [--yes]` | 移除受控块，默认 dry-run |
 | `smem sync [--cwd .] [--all] [--inject-agents-md] [--json]` | 采集 + 消费 inbox + 重编译 |
-| `smem backfill --all [--json]` | 确定性历史回填（零 LLM）：修复孤儿摘要、清理噪声项目与云同步冲突、生成全局项目地图与高频入口文件 |
+| `smem distill [--cwd .] [--all] [--no-llm] [--max-topics 12] [--json]` | 四层沉淀：零 Token 收编宿主原生卡 + 模块聚类压缩 + 未覆盖主会话增量蒸馏 |
+| `smem backfill --all [--full-history] [--json]` | 确定性历史回填（零 LLM）：修复孤儿摘要、折叠子代理噪音、清理云同步冲突、生成全局项目地图 |
 | `smem archive --sessions [--inject-agents-md] [--json]` | 全量历史会话按月归档（`sessions/archive/YYYY-MM.md` + `sessions/index.md`）并内联摘要到 `AGENTS.md` |
 | `smem observe start\|run\|audit\|exclude` | 7 天对照观测（区分被动注入 `injected` 与主动读文件 `triggered_read`，自动排除临时/测试会话） |
 | `smem start [--port 17820] [--open] [--no-daemon]` | 常驻守护 + HTTP 查看页 |
@@ -154,15 +156,18 @@ smem restore 63bd40                         # 误删可恢复（Web 页也有按
 
 ```
 项目/
-├── AGENTS.md                    # ← 受控块直接内联全局项目地图 + 本项目摘要（活跃期 180s 内推迟更新，缓存安全）
+├── AGENTS.md                    # ← L0 受控块：全局项目地图 + 本项目红线 + ≤12 条模块速查（0/1 跳直达，活跃期 180s 内缓存保护）
 └── .agents/                     # git 自动忽略（写入 .git/info/exclude，无 git 则本地 .gitignore）
-    ├── MEMORY.md                # ≤450 token 索引：全局红线 + Top3 红线 + 最新交接 + 最近会话
-    ├── decisions.md             # 全量 active 记忆（含全局与本项目），含完整 fact_id、依据、来源
+    ├── MAP.md                   # L1 模块地图（≤1,500 tokens，承接全量模块与 >12 模块溢出路由）
+    ├── topics/
+    │   └── <slug>.md            # L2 模块详情卡（完整结论、坑点、已核验相对路径、溯源会话 ID、已取代旧结论）
+    ├── MEMORY.md                # ≤450 token 紧凑摘要索引
+    ├── decisions.md             # 全量 active 记忆账本，含完整 fact_id、依据、来源与取代链
     ├── LIVE_PULSE.md            # 30 分钟内活跃会话（真实总数，展示前 10，RUNNING/RECENT）
-    ├── sessions/
-    │   ├── index.md             # 按月归档总索引（全量历史，不限 15 条）
-    │   ├── archive/YYYY-MM.md   # 按月会话全量归档（保留行内代码标识，不截断深层历史）
-    │   ├── s_<8位hex>.md        # 单次跨 Agent 会话档案卡（最近 15 次）
+    ├── sessions/                # L3 原始会话底账（已折叠子代理噪音，保留 2,000 字结构化结论）
+    │   ├── index.md             # 项目级语义总目录
+    │   ├── archive/YYYY-MM.md   # 按月主会话归档
+    │   ├── s_<8位hex>.md        # 最近 15 次会话卡片
     │   └── latest.md            # 最近 15 次会话一览
     ├── inbox.jsonl              # ← 你/Agent 往这里丢一行 JSON，5 秒内被消费
     └── inbox.processed.jsonl    # 已消费归档（脱敏，保留最近 200 行）

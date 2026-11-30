@@ -77,6 +77,98 @@ def clean_prose(text: str, *, keep_lines: bool = False) -> str:
     return out.strip()
 
 
+def structured_outcome(text: str, max_chars: int = 2000) -> str:
+    """Keep multi-line structure (bullets/tables/inline tokens) up to ``max_chars``."""
+    if not text:
+        return ""
+    out = _CODE_FENCE_RX.sub("\n", text)
+    out = re.sub(r"::zcode-[a-z-]+\{[^}\n]*\}", "", out)
+    out = _INLINE_CODE_RX.sub(
+        lambda m: m.group(0)[1:-1] if len(m.group(0)) <= 120 else " ",
+        out,
+    )
+    out = strip_urls(out)
+    out = _HTML_TAG_RX.sub(" ", out)
+    out = out.replace("\r\n", "\n").replace("\r", "\n")
+    cleaned_lines: List[str] = []
+    for raw_line in out.splitlines():
+        line = _WS_RX.sub(" ", raw_line).strip()
+        if not line:
+            if cleaned_lines and cleaned_lines[-1] != "":
+                cleaned_lines.append("")
+            continue
+        cleaned_lines.append(line)
+    joined = "\n".join(cleaned_lines).strip()
+    if not joined:
+        return ""
+    if len(joined) <= max_chars:
+        return joined
+
+    # Cut cleanly at paragraph / line boundary first, then sentence boundary
+    acc: List[str] = []
+    total = 0
+    for line in cleaned_lines:
+        add_len = len(line) + (1 if acc else 0)
+        if acc and total + add_len > max_chars:
+            break
+        if not acc and len(line) > max_chars:
+            acc.append(first_sentences(line, max_chars))
+            total = len(acc[0])
+            break
+        acc.append(line)
+        total += add_len
+    return "\n".join(acc).strip()
+
+
+_GENERIC_TITLE_RX = re.compile(
+    r"^(?:"
+    r"根据当前(?:文件夹|目录|项目).{0,12}|"
+    r"(?:你)?先和我确认一件事|"
+    r"接续之前的\s*session.*|"
+    r"检查一下(?:这个进程|当前文件夹|我之前).*|"
+    r"只读调查.*|"
+    r"参照这个项目的介绍|"
+    r"基于现在的架构|"
+    r"拉取这个\s*skill|"
+    r"读取这个交接包|"
+    r"AGENTS\.md\s+instructions.*|"
+    r"[A-Za-z]:[\\/].*"
+    r")$",
+    re.I,
+)
+
+
+def enrich_title(
+    title: str,
+    outcome: str,
+    touched_files: Sequence[str] = (),
+    *,
+    max_chars: int = 64,
+) -> str:
+    """Replace vague/generic titles with deliverable + first outcome clause."""
+    t = (title or "").strip()
+    is_generic = (not t) or len(t) <= 3 or bool(_GENERIC_TITLE_RX.match(t))
+    if not is_generic:
+        return t
+    lead = first_sentences(outcome, 90)
+    lead = re.sub(r"^(?:完成|已完成|核实完了|已整理|已修复|检查完了|好的|是的|先直接回答|直接回答|结论)[：:，,。.\s]*", "", lead).strip()
+    key_file = ""
+    for fp in touched_files:
+        name = Path(str(fp)).name
+        if name and not name.startswith(".") and name.lower() not in ("agents.md", "memory.md", "skill.md", "readme.md"):
+            key_file = name
+            break
+    if key_file and lead and key_file not in lead:
+        cand = f"{key_file} · {lead}"
+    elif lead:
+        cand = lead
+    elif key_file:
+        cand = key_file
+    else:
+        return t or "(未命名)"
+    return clean_title(cand, max_chars=max_chars) or t or "(未命名)"
+
+
 def first_sentences(text: str, max_chars: int = 400) -> str:
     """Take whole sentences up to ``max_chars`` — never cut mid-sentence."""
     text = clean_prose(text)
@@ -146,7 +238,9 @@ def extract_next_steps(text: str, max_chars: int = 240) -> str:
 
 # --- file path extraction ----------------------------------------------------
 
-_WIN_ABS_RX = re.compile(r"[A-Za-z]:[\\/][^\s\"'<>|*?\r\n\t]{1,300}")
+_WIN_ABS_RX = re.compile(
+    r"[A-Za-z]:[\\/][^\s\"'<>|*?\r\n\t`，。；：！？、（）【】《》,;)\]}]{1,300}"
+)
 _POSIX_ABS_RX = re.compile(r"(?<![\w.:/~])/(?:[A-Za-z0-9_.@+\-]+/){1,12}[A-Za-z0-9_.@+\-]*")
 
 _KNOWN_EXTS = (
@@ -338,13 +432,17 @@ def extract_digest(
     assistants = [m["text"] for m in msgs if m["role"] == "assistant"]
     last_assistant = assistants[-1] if assistants else ""
 
-    outcome = first_sentences(last_assistant, 400)
+    outcome = structured_outcome(last_assistant, max_chars=2000)
     if not outcome and assistants:
-        outcome = first_sentences(assistants[-2] if len(assistants) > 1 else assistants[-1], 400)
+        outcome = structured_outcome(
+            assistants[-2] if len(assistants) > 1 else assistants[-1],
+            max_chars=2000,
+        )
 
-    # summary: first user ask + last conclusion, compact
+    # summary: first user ask + compact opening of last conclusion
     head = first_sentences(first_user, 160)
-    summary_bits = [b for b in (head, outcome) if b]
+    tail = first_sentences(outcome, 360)
+    summary_bits = [b for b in (head, tail) if b]
     summary = " → ".join(summary_bits)[:600]
 
     next_steps = extract_next_steps(last_assistant)
@@ -361,6 +459,8 @@ def extract_digest(
                 seen.add(k)
                 files.append(p)
     files = files[:20]
+
+    title = enrich_title(title, outcome, files)
 
     return {
         "clean_title": title,
