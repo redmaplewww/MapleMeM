@@ -406,6 +406,60 @@ def is_ignored_root(root: str | Path, db_path: str | Path) -> bool:
     return False
 
 
+def _write_text_if_changed(path: Path, text: str) -> bool:
+    try:
+        if path.exists() and path.read_text(encoding="utf-8", errors="replace") == text:
+            return False
+    except OSError:  # pragma: no cover - defensive
+        pass
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8", newline="\n")
+    return True
+
+
+def mirror_archive_catalog(root: Path, project_name: str) -> Dict[str, Any]:
+    """Mirror ``sessions/archive/*.md`` into ``archives/`` and write ``CATALOG.md``.
+
+    ``compiler`` owns the canonical monthly archives (``.agents/sessions/``);
+    this deterministic companion keeps the documented top-level names
+    ``.agents/archives/YYYY-MM.md`` + ``.agents/CATALOG.md`` in sync without
+    changing the compile contract.
+    """
+    agents = Path(root) / AGENTS_DIR
+    archive = agents / "sessions" / "archive"
+    out_dir = agents / "archives"
+    months = sorted(archive.glob("*.md")) if archive.is_dir() else []
+    mirrored = 0
+    for src in months:
+        try:
+            text = src.read_text(encoding="utf-8", errors="replace")
+        except OSError:  # pragma: no cover - defensive
+            continue
+        if _write_text_if_changed(out_dir / src.name, text):
+            mirrored += 1
+
+    lines = [
+        f"# 会话归档总目录 · {project_name}",
+        "",
+        "> 由 `smem archive --sessions` 生成；月度归档与语义索引一一对应。",
+        "",
+        "## 月度归档",
+        "",
+    ]
+    if months:
+        lines.extend(f"- [{src.stem}](archives/{src.name})" for src in months)
+    else:
+        lines.append("（暂无历史会话）")
+    lines += ["", "## 语义索引", "", "- [sessions/index.md](sessions/index.md)"]
+    catalog = "\n".join(lines) + "\n"
+    catalog_changed = _write_text_if_changed(agents / "CATALOG.md", catalog)
+    return {
+        "months": len(months),
+        "mirrored": mirrored,
+        "catalog_changed": catalog_changed,
+    }
+
+
 def archive_all_sessions(
     store: Store, *, force_agents_sync: bool = False, sync_agents: bool = False
 ) -> Dict[str, Any]:
@@ -413,6 +467,8 @@ def archive_all_sessions(
     compiled = 0
     total_sessions = 0
     skipped = 0
+    catalog_files = 0
+    mirrored_months = 0
     for p in store.list_projects():
         root = p.get("root") or ""
         if is_noise_project_path(root) or not Path(root).is_dir():
@@ -423,9 +479,17 @@ def archive_all_sessions(
         )
         compiled += 1
         total_sessions += int(out.get("archived_sessions") or 0)
+        meta = mirror_archive_catalog(
+            Path(root), str(p.get("name") or Path(root).name)
+        )
+        mirrored_months += int(meta["months"])
+        if meta["catalog_changed"]:
+            catalog_files += 1
     return {
         "ok": True,
         "projects_compiled": compiled,
         "archived_sessions": total_sessions,
         "skipped": skipped,
+        "catalog_files": catalog_files,
+        "mirrored_months": mirrored_months,
     }

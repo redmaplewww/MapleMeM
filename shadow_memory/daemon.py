@@ -60,7 +60,7 @@ def run_automation_tick(
 
     if settings.get("nightly_consolidate") and should_run_nightly(store, settings, now):
         try:
-            report["consolidate"] = run_consolidation(store, trigger="daemon")
+            report["consolidate"] = run_consolidation(store, trigger="daemon", home=home)
         except Exception as exc:  # pragma: no cover - defensive
             report["consolidate"] = {"error": f"{type(exc).__name__}: {exc}"}
         state["last_consolidate_at"] = clock

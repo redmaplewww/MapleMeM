@@ -156,6 +156,10 @@ class Handler(BaseHTTPRequestHandler):
                         "report": build_report(self.state.store),
                     }
                 )
+            elif path == "/api/facts/pending":
+                pid = qs.get("project_id") or None
+                facts = self.state.store.list_pending_facts(pid)
+                self._json({"ok": True, "count": len(facts), "facts": facts, "pending": facts})
             elif path.startswith("/api/facts/") and path.endswith("/chain"):
                 fid = path[len("/api/facts/") : -len("/chain")].strip("/")
                 self._json(self._api_chain(fid))
@@ -175,10 +179,16 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if path == "/api/facts":
                 self._json(self._api_write_fact(body))
+            elif path == "/api/facts/approve-all":
+                self._json(self._api_approve_all(body))
             elif path == "/api/settings":
                 self._json(self._api_update_settings(body))
+            elif path == "/api/learn/run":
+                self._json(self._api_learn_run(body))
             elif path == "/api/review/decide":
                 self._json(self._api_review_decide(body))
+            elif path == "/api/consolidate/preview":
+                self._json(self._api_consolidate_preview(body))
             elif path == "/api/consolidate/run":
                 self._json(self._api_consolidate_run(body))
             elif path == "/api/consolidate/undo":
@@ -189,12 +199,23 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(self._api_compile(body))
             elif path == "/api/inbox/consume":
                 self._json(self._api_consume(body))
+            elif path == "/api/observe/start":
+                self._json(self._api_observe_start(body))
             elif path == "/api/observe/scan":
                 self._json(self._api_observe_scan(body))
             elif path == "/api/observe/exclude":
                 self._json(self._api_observe_exclude(body))
             elif path == "/api/observe/audit":
                 self._json(self._api_observe_audit(body))
+            elif path.startswith("/api/facts/") and path.endswith("/unpin"):
+                fid = path[len("/api/facts/") : -len("/unpin")].strip("/")
+                self._json(self._api_fact_pin(fid, {"pinned": False}))
+            elif path.startswith("/api/facts/") and path.endswith("/approve"):
+                fid = path[len("/api/facts/") : -len("/approve")].strip("/")
+                self._json(self._api_fact_approve(fid, body))
+            elif path.startswith("/api/facts/") and path.endswith("/reject"):
+                fid = path[len("/api/facts/") : -len("/reject")].strip("/")
+                self._json(self._api_fact_reject(fid, body))
             elif path.startswith("/api/facts/") and path.endswith("/pin"):
                 fid = path[len("/api/facts/") : -len("/pin")].strip("/")
                 self._json(self._api_fact_pin(fid, body))
@@ -319,6 +340,78 @@ class Handler(BaseHTTPRequestHandler):
         res = store.restore_fact(fact_id)
         self._recompile(fact.get("project_id") if fact else None)
         return {"ok": True, **res}
+
+    def _api_fact_approve(self, fact_id: str, body: Dict[str, Any]) -> Dict[str, Any]:
+        store = self.state.store
+        result = store.approve_pending_fact(
+            fact_id,
+            content=body.get("content"),
+            kind=body.get("kind"),
+        )
+        fact = store.get_fact(fact_id)
+        self._recompile(fact.get("project_id") if fact else None)
+        return {"ok": True, "action": "approve", **result}
+
+    def _api_fact_reject(self, fact_id: str, body: Dict[str, Any]) -> Dict[str, Any]:
+        store = self.state.store
+        fact = store.get_fact(fact_id)
+        result = store.reject_pending_fact(
+            fact_id, str(body.get("reason") or "rejected by user")
+        )
+        self._recompile(fact.get("project_id") if fact else None)
+        return {"ok": True, "action": "reject", **result}
+
+    def _api_approve_all(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        store = self.state.store
+        project_id = body.get("project_id") or None
+        facts = store.list_pending_facts(project_id)
+        results = [
+            store.approve_pending_fact(f.get("fact_id") or "") for f in facts
+        ]
+        self._recompile(project_id)
+        return {
+            "ok": True,
+            "action": "approve_all",
+            "count": len(results),
+            "results": results,
+        }
+
+    def _api_learn_run(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        result = run_learn_pass(
+            self.state.store,
+            project_id=body.get("project_id") or None,
+            home=self.state.home,
+            use_llm=False if body.get("no_llm") else None,
+        )
+        return {"ok": True, "learn": result}
+
+    def _api_consolidate_preview(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        report = run_consolidation(
+            self.state.store,
+            project_id=body.get("project_id") or None,
+            dry_run=True,
+            use_llm=False if body.get("no_llm") else None,
+            trigger=str(body.get("trigger") or "manual"),
+            home=self.state.home,
+        )
+        return {"ok": True, **report}
+
+    def _api_observe_start(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        store = self.state.store
+        info = init_experiment(
+            store,
+            window_days=int(body.get("window_days") or 7),
+            reset=bool(body.get("reset")),
+        )
+        scan = scan_sessions(
+            store, home=self.state.home, window_days=info["window_days"]
+        )
+        return {
+            "ok": True,
+            "experiment": info,
+            "scan": scan,
+            "report": build_report(store),
+        }
 
     def _api_sessions(self, qs: Dict[str, str]) -> Dict[str, Any]:
         store = self.state.store
@@ -515,6 +608,7 @@ class Handler(BaseHTTPRequestHandler):
             learn_result = run_learn_pass(
                 store,
                 project_id=project_id,
+                home=self.state.home,
                 use_llm=False if body.get("no_llm") else None,
             )
             if body.get("learn_only"):
@@ -525,6 +619,7 @@ class Handler(BaseHTTPRequestHandler):
             dry_run=bool(body.get("dry_run")),
             use_llm=False if body.get("no_llm") else None,
             trigger=str(body.get("trigger") or "manual"),
+            home=self.state.home,
         )
         return {"ok": True, **report, "learn": learn_result}
 

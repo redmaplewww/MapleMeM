@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 
 import shadow_memory.collectors as collectors_pkg
-from shadow_memory.collectors import claude_code, codex, common, zcode
+from shadow_memory.collectors import antigravity, claude_code, codex, common, zcode
 from shadow_memory.store import Store
 
 
@@ -549,6 +549,87 @@ def test_zcode_limit_orders_by_updated(store, tmp_path, projdir):
 
 
 # =============================================================================
+# Antigravity
+# =============================================================================
+
+
+def _make_antigravity_transcript(home: Path, projdir: Path, brain_id: str = "brain-1") -> Path:
+    path = (
+        home
+        / ".gemini"
+        / "antigravity"
+        / "brain"
+        / brain_id
+        / ".system_generated"
+        / "logs"
+        / "transcript.jsonl"
+    )
+    _write_jsonl(
+        path,
+        [
+            {
+                "step_index": 0,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "content": "修复 Antigravity 导出，改 src/ag_export.py",
+                "created_at": "2026-11-26T10:00:00Z",
+                "cwd": str(projdir),
+            },
+            {
+                "step_index": 1,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "content": "已修复 src/ag_export.py。\n下一步： 跑 smoke 测试",
+                "created_at": "2026-11-26T10:01:00Z",
+            },
+        ],
+    )
+    return path
+
+
+def test_antigravity_collect(store, tmp_path, projdir):
+    path = _make_antigravity_transcript(tmp_path, projdir)
+    report = antigravity.collect(store, tmp_path / ".gemini" / "antigravity" / "brain")
+    assert report["count"] == 1
+    s = store.list_sessions()[0]
+    assert s["agent"] == "antigravity"
+    assert s["session_id"] == "brain-1"
+    assert "Antigravity" in s["clean_title"] or "导出" in s["clean_title"]
+    assert "src/ag_export.py" in s["touched_files"]
+    assert s["next_steps"] == "跑 smoke 测试"
+    assert s["message_count"] == 2
+    assert s["project_id"] == store.ensure_project(str(projdir))["project_id"]
+    assert s["digest_source"] == str(path)
+
+
+def test_antigravity_cwd_from_metadata(store, tmp_path, projdir):
+    base = tmp_path / ".gemini" / "antigravity" / "brain" / "brain-meta"
+    transcript = base / ".system_generated" / "logs" / "transcript.jsonl"
+    _write_jsonl(
+        transcript,
+        [
+            {"role": "user", "content": "任务：整理发布脚本"},
+            {"role": "assistant", "content": "已完成，改了 scripts/release.py"},
+        ],
+    )
+    (base / "metadata.json").write_text(
+        json.dumps({"workspace": str(projdir)}), encoding="utf-8"
+    )
+    report = antigravity.collect(
+        store, tmp_path / ".gemini" / "antigravity" / "brain"
+    )
+    assert report["count"] == 1
+    assert store.list_sessions()[0]["project_id"] == store.ensure_project(
+        str(projdir)
+    )["project_id"]
+
+
+def test_antigravity_missing_dir(store, tmp_path):
+    report = antigravity.collect(store, tmp_path / "none")
+    assert report["count"] == 0 and report["skipped"] == "no base dir"
+
+
+# =============================================================================
 # dispatcher
 # =============================================================================
 
@@ -573,14 +654,15 @@ def full_home(tmp_path, projdir):
         ],
     )
     _make_zcode_db(tmp_path / ".zcode" / "cli" / "db" / "db.sqlite", projdir)
+    _make_antigravity_transcript(tmp_path, projdir)
     return tmp_path
 
 
 def test_collect_all_runs_every_agent(store, full_home):
     report = collectors_pkg.collect_all(store, home=full_home)
-    assert set(report["agents"]) == {"claude-code", "codex", "zcode"}
-    assert report["total"] == 3
-    assert store.counts()["sessions"] == 3
+    assert set(report["agents"]) == {"claude-code", "codex", "zcode", "antigravity"}
+    assert report["total"] == 4
+    assert store.counts()["sessions"] == 4
 
 
 def test_collect_all_isolates_failures(store, full_home, monkeypatch):

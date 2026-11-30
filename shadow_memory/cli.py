@@ -23,6 +23,29 @@ from .store import Store, resolve_db_path, resolve_home, safe_slug
 PROG = "smem"
 
 
+# --- console encoding guard --------------------------------------------------
+
+def harden_console_streams() -> None:
+    """Never crash on a non-UTF-8 console (Windows ``cp936``/``gbk`` pipes).
+
+    The CLI prints Unicode glyphs (``✓`` / ``→`` / ``·``).  When stdout or
+    stderr is a real file/pipe whose encoding cannot represent them, Python
+    raises ``UnicodeEncodeError`` mid-command.  Reconfiguring ``errors`` to
+    ``replace`` keeps every command exit-code clean; genuine UTF-8 terminals
+    are untouched (their encoding already handles all glyphs, so behaviour is
+    byte-identical).
+    """
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            encoding = (getattr(stream, "encoding", None) or "").lower()
+            reconfigure = getattr(stream, "reconfigure", None)
+            if not encoding or "utf" in encoding or not callable(reconfigure):
+                continue
+            reconfigure(errors="replace")
+        except (ValueError, OSError, AttributeError):  # pragma: no cover - defensive
+            continue
+
+
 # --- output helpers ----------------------------------------------------------
 
 def _supports_color() -> bool:
@@ -81,6 +104,7 @@ def _do_sync(args, store: Store) -> Dict[str, Any]:
         cwd=_cwd(args),
         all_projects=bool(getattr(args, "all", False)),
         collect=True,
+        home=getattr(args, "home", None),
         sync_agents=bool(getattr(args, "inject_agents_md", False)),
         force_agents_sync=bool(getattr(args, "inject_agents_md", False)),
     )
@@ -311,8 +335,10 @@ def cmd_forget(args) -> int:
         store.close()
 
 
-def _probe_daemon(port: int = 17820) -> Optional[Dict[str, Any]]:
+def _probe_daemon(port: Optional[int] = None) -> Optional[Dict[str, Any]]:
     import urllib.request
+    if port is None:
+        port = _daemon_probe_port()
     try:
         with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/status", timeout=0.4) as resp:
             if resp.status == 200:
@@ -322,14 +348,30 @@ def _probe_daemon(port: int = 17820) -> Optional[Dict[str, Any]]:
     return None
 
 
+def _daemon_probe_port() -> int:
+    """Port probed by ``smem status``; overridable for isolated test runs.
+
+    ``SHADOW_MEMORY_DAEMON_PORT`` lets a sandbox point the probe at a closed
+    port so the real ``127.0.0.1:17820`` daemon is never contacted.
+    """
+    raw = os.environ.get("SHADOW_MEMORY_DAEMON_PORT")
+    if raw:
+        try:
+            return int(raw)
+        except ValueError:
+            pass
+    return 17820
+
+
 def cmd_status(args) -> int:
     store = _store(args)
     try:
         counts = store.counts()
         projects = store.list_projects()
-        live = _probe_daemon(17820)
+        probe_port = _daemon_probe_port()
+        live = _probe_daemon(probe_port)
         print(bold(f"MapleMem (shadow-memory) {__version__}"))
-        print(_kv("守护服务", ok("运行中 · http://127.0.0.1:17820/") if live else warn("未运行（可用 smem start 启动）")))
+        print(_kv("守护服务", ok(f"运行中 · http://127.0.0.1:{probe_port}/") if live else warn("未运行（可用 smem start 启动）")))
         print(_kv("数据库", str(store.path)))
         print(_kv("数据目录", str(Path(store.path).parent)))
         print(_kv("FTS5", "可用" if getattr(store, "fts_enabled", False) else dim("不可用（降级 LIKE）")))
@@ -535,6 +577,18 @@ def cmd_observe(args) -> int:
             report = observe_mod.build_report(
                 store, include_excluded=include_excluded
             )
+            saved_path = None
+            project_reports: List[str] = []
+            if getattr(args, "save", False):
+                saved_path = observe_mod.export_report(report)
+                project_reports = observe_mod.export_project_reports(store, report)
+            if getattr(args, "json", False):
+                payload: Dict[str, Any] = {"ok": True, "scan": scan, "report": report}
+                if saved_path is not None:
+                    payload["saved"] = saved_path
+                    payload["project_reports"] = project_reports
+                print(json.dumps(payload, ensure_ascii=False, indent=2))
+                return 0
             extra = f" · 已排除 {scan['excluded']['sessions']}"
             if rescan:
                 extra += f" · 重判 {scan['rescanned']} 条"
@@ -545,10 +599,11 @@ def cmd_observe(args) -> int:
                 print(bad("  ! " + err))
             print()
             _print_observe_report(report)
-            if getattr(args, "save", False):
-                path = observe_mod.export_report(report)
+            if saved_path is not None:
                 print()
-                print(ok("✓ 日报已写入 ") + accent(path))
+                print(ok("✓ 日报已写入 ") + accent(saved_path))
+                for rel in project_reports:
+                    print(ok("✓ 项目观测 ") + accent(rel))
             return 0
 
         if action == "exclude":
@@ -872,7 +927,10 @@ def cmd_review(args) -> int:
         learn_result = None
         if args.learn_now:
             learn_result = run_learn_pass(
-                store, project_id=pid, use_llm=False if args.no_llm else None
+                store,
+                project_id=pid,
+                home=args.home,
+                use_llm=False if args.no_llm else None,
             )
         if args.approve:
             result = store.approve_pending_fact(args.approve)
@@ -941,6 +999,7 @@ def cmd_consolidate(args) -> int:
             project_id=pid,
             dry_run=bool(args.dry_run),
             use_llm=False if args.no_llm else None,
+            home=args.home,
         )
         if args.json:
             print(json.dumps(report, ensure_ascii=False, indent=2))
@@ -1102,7 +1161,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     o = osp.add_parser("run", parents=[common], help="增量扫描并打印配置前后对比")
     o.add_argument("--window", type=int, default=None, help="临时覆盖窗口天数")
-    o.add_argument("--save", action="store_true", help="落盘 Markdown 日报到数据目录 reports/")
+    o.add_argument("--save", action="store_true", help="落盘 Markdown 日报（reports/ 与项目 .agents/OBSERVE.md）")
     o.add_argument(
         "--include-excluded", action="store_true",
         help="报表含测试/开发会话（默认排除）",
@@ -1111,6 +1170,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--rescan", action="store_true",
         help="按最新规则重判所有已有事件（幂等，不覆盖人工打标）",
     )
+    o.add_argument("--json", action="store_true", help="JSON 输出（scan + report）")
     o.set_defaults(func=cmd_observe)
 
     o = osp.add_parser("exclude", parents=[common], help="登记/查看观测排除项（只打标不删数据）")
@@ -1344,6 +1404,7 @@ def _cmd_restore(args) -> int:
 
 
 def main(argv: Optional[List[str]] = None) -> int:
+    harden_console_streams()
     parser = build_parser()
     args = parser.parse_args(argv)
     if not getattr(args, "command", None):

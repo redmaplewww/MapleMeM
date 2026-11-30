@@ -889,11 +889,12 @@ def run_consolidation(
     slim_token_threshold: int = DEFAULT_SLIM_TOKEN_THRESHOLD,
     daily_token_budget: Optional[int] = None,
     trigger: str = "manual",
+    home: Optional[Path] = None,
 ) -> Dict[str, Any]:
     settings = get_settings(store)
     ttl_days = int(handoff_ttl_days if handoff_ttl_days is not None else settings["consolidate_handoff_ttl_days"])
     budget = int(daily_token_budget if daily_token_budget is not None else settings["consolidate_daily_token_budget"])
-    config = resolve_llm_config()
+    config = resolve_llm_config(home)
 
     projects: List[Dict[str, Any]] = []
     if project_id:

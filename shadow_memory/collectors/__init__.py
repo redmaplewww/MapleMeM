@@ -11,14 +11,23 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from . import claude_code, codex, common, zcode
+from . import antigravity, claude_code, codex, common, zcode
 
-__all__ = ["collect_all", "recent_sessions", "common", "claude_code", "codex", "zcode"]
+__all__ = [
+    "collect_all",
+    "recent_sessions",
+    "common",
+    "antigravity",
+    "claude_code",
+    "codex",
+    "zcode",
+]
 
 COLLECTORS = (
     ("claude-code", claude_code.collect),
     ("codex", codex.collect),
     ("zcode", zcode.collect),
+    ("antigravity", antigravity.collect),
 )
 
 
@@ -39,12 +48,18 @@ def recent_sessions(
     base = Path(home) if home else None
     if base is None:
         probes = (
+            lambda: antigravity.recent_sessions(since_epoch=since, limit=limit),
             lambda: claude_code.recent_sessions(since_epoch=since, limit=limit),
             lambda: codex.recent_sessions(since_epoch=since, limit=limit),
             lambda: zcode.recent_sessions(since_epoch=since, limit=limit),
         )
     else:
         probes = (
+            lambda: antigravity.recent_sessions(
+                base / ".gemini" / "antigravity" / "brain",
+                since_epoch=since,
+                limit=limit,
+            ),
             lambda: claude_code.recent_sessions(
                 base / ".claude" / "projects", since_epoch=since, limit=limit
             ),
@@ -97,4 +112,6 @@ def _override_base(name: str, home: Path) -> Path:
         return home / ".codex" / "sessions"
     if name == "zcode":
         return home / ".zcode" / "cli" / "db" / "db.sqlite"
+    if name == "antigravity":
+        return home / ".gemini" / "antigravity" / "brain"
     return home

@@ -1611,6 +1611,31 @@ def export_report(report: Dict[str, Any], *, home: Optional[Path] = None) -> str
     return str(path)
 
 
+def export_project_reports(
+    store: Store,
+    report: Dict[str, Any],
+    *,
+    filename: str = "OBSERVE.md",
+) -> List[str]:
+    """Mirror the observation report into every project's ``.agents/OBSERVE.md``."""
+    from .compiler import AGENTS_DIR
+
+    text = render_markdown_report(report)
+    written: List[str] = []
+    for proj in store.list_projects():
+        root = Path(str(proj.get("root") or ""))
+        if not root.is_dir():
+            continue
+        path = root / AGENTS_DIR / filename
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text, encoding="utf-8", newline="\n")
+        except OSError:  # pragma: no cover - defensive
+            continue
+        written.append(str(path))
+    return written
+
+
 def audit_event(
     store: Store,
     session_id: str,

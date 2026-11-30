@@ -10,6 +10,7 @@ build/
 .venv/
 venv/
 .agents/
+.e2e-work/
 AGENTS.md
 *.sqlite
 *.sqlite-wal
