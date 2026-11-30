@@ -448,3 +448,22 @@ def test_concurrent_writes_are_serialised(store, proj):
         t.join()
     assert not errors
     assert len(store.search_facts(project_id=proj["project_id"], status="active")) == 12
+
+
+def test_ensure_project_reuses_renamed_root_without_integrity_error(store, tmp_path):
+    old_dir = tmp_path / "old-name"
+    new_dir = tmp_path / "NewName"
+    old_dir.mkdir()
+    new_dir.mkdir()
+    p1 = store.ensure_project(str(old_dir))
+    store.write_fact(content="重命名目录前写入的结论", project_id=p1["project_id"])
+    store._conn.execute(
+        "UPDATE project SET name='NewName', root=? WHERE project_id=?",
+        (str(new_dir.resolve()), p1["project_id"]),
+    )
+    store._conn.commit()
+    p2 = store.ensure_project(str(new_dir))
+    assert p2["project_id"] == p1["project_id"]
+    assert p2["name"] == "NewName"
+    assert store.find_project_by_root(str(new_dir))["project_id"] == p1["project_id"]
+    assert len(store.search_facts(project_id=p2["project_id"], status="active")) == 1

@@ -532,11 +532,22 @@ class Store:
                 "SELECT * FROM project WHERE project_id=?", (pid,)
             ).fetchone()
             if row is None:
+                if os.name == "nt":
+                    row = self._conn.execute(
+                        "SELECT * FROM project WHERE root=? OR lower(root)=lower(?) LIMIT 1",
+                        (root, root),
+                    ).fetchone()
+                else:
+                    row = self._conn.execute(
+                        "SELECT * FROM project WHERE root=? LIMIT 1", (root,)
+                    ).fetchone()
+            if row is None:
                 self._conn.execute(
                     "INSERT INTO project(project_id, name, root, last_active) VALUES (?,?,?,?)",
                     (pid, pname, root, now),
                 )
             else:
+                pid = str(row["project_id"])
                 self._conn.execute(
                     "UPDATE project SET last_active=?, name=COALESCE(?, name) WHERE project_id=?",
                     (now, name, pid),
@@ -558,7 +569,20 @@ class Store:
         return dict(row) if row else None
 
     def find_project_by_root(self, root: str) -> Optional[Dict[str, Any]]:
-        return self.get_project(project_id_for(os.path.abspath(str(root))))
+        abs_root = os.path.abspath(str(root))
+        found = self.get_project(project_id_for(abs_root))
+        if found:
+            return found
+        if os.name == "nt":
+            row = self._conn.execute(
+                "SELECT * FROM project WHERE root=? OR lower(root)=lower(?) LIMIT 1",
+                (abs_root, abs_root),
+            ).fetchone()
+        else:
+            row = self._conn.execute(
+                "SELECT * FROM project WHERE root=? LIMIT 1", (abs_root,)
+            ).fetchone()
+        return dict(row) if row else None
 
     def list_projects(self) -> List[Dict[str, Any]]:
         rows = self._conn.execute(
