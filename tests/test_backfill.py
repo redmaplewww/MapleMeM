@@ -24,20 +24,20 @@ def _mk_real_proj(store: Store, root: str, name: str):
 
 
 def test_is_noise_project_path_filters_temp_uuid_and_eval():
-    assert B.is_noise_project_path(r"C:\Users\zzg\AppData\Local\Temp\live-memory-eval") is True
-    assert B.is_noise_project_path(r"C:\Users\zzg\.zcode\workspace\97435253-a76f-4edc-b844-22002d785c25") is True
+    assert B.is_noise_project_path(r"C:\Users\dev\AppData\Local\Temp\live-memory-eval") is True
+    assert B.is_noise_project_path(r"C:\Users\dev\.zcode\workspace\97435253-a76f-4edc-b844-22002d785c25") is True
     assert B.is_noise_project_path(r"G:\Projects\d58653ff-6a1d-49a4-a39b-feb9dd9f964d") is True
     assert B.is_noise_project_path(r"G:\Projects\OrderLab") is False
-    assert B.is_noise_project_path(r"I:\空爆") is False
+    assert B.is_noise_project_path(r"D:\仿真算例") is False
 
 
 def test_repair_orphan_digests_and_prune_noise(store):
-    p_real = _mk_real_proj(store, r"I:\KongBao", "空爆")
-    p_noise = _mk_real_proj(store, r"C:\Users\zzg\AppData\Local\Temp\eval-xyz", "eval-xyz")
+    p_real = _mk_real_proj(store, r"D:\SimLab", "仿真平台")
+    p_noise = _mk_real_proj(store, r"C:\Users\dev\AppData\Local\Temp\eval-xyz", "eval-xyz")
 
     store.upsert_session_digest(
         agent="zcode", session_id="s-orphan-hit", project_id=None,
-        cwd=r"I:\KongBao\backend", clean_title="子目录会话",
+        cwd=r"D:\SimLab\backend", clean_title="子目录会话",
         updated_at=iso(utcnow() - timedelta(minutes=10)),
     )
     store.upsert_session_digest(
@@ -73,12 +73,12 @@ def test_clean_sync_conflicts_removes_remote_copies(tmp_path):
 
 
 def test_backfill_project_map_and_positions(store):
-    p1 = _mk_real_proj(store, r"I:\KongBao", "空爆")
+    p1 = _mk_real_proj(store, r"D:\SimLab", "仿真平台")
     p2 = _mk_real_proj(store, r"D:\OrderLab", "OrderLab")
     for i in range(4):
         store.upsert_session_digest(
             agent="zcode", session_id=f"kb-{i}", project_id=p1["project_id"],
-            cwd=p1["root"], clean_title=f"空爆迭代{i}",
+            cwd=p1["root"], clean_title=f"仿真迭代{i}",
             touched_files=["src/main.py", "src/solver.py", "README.md"],
             updated_at=iso(utcnow() - timedelta(hours=i + 1)),
         )
@@ -93,7 +93,7 @@ def test_backfill_project_map_and_positions(store):
     assert pm["ok"] is True and pm["included"] == 2
     assert pm["est_tokens"] <= 200
     g_facts = store.search_facts(scope="global", status="active")
-    assert any("空爆" in f["content"] and "OrderLab" in f["content"] for f in g_facts)
+    assert any("仿真平台" in f["content"] and "OrderLab" in f["content"] for f in g_facts)
 
     # Idempotent re-run
     pm2 = B.backfill_project_map(store, max_tokens=200, include_nonexistent=True)

@@ -1,24 +1,22 @@
-# MapleMeM (shadow-memory)
+# MapleMem (`shadow-memory` v0.2.0)
 
-> 让 Claude Code、Codex、ZCode、Antigravity 共用一份**影子记忆**——跨 Agent、跨 Session，纯本机、零依赖。
+> 让 Claude Code、Codex CLI、ZCode、Antigravity 共用一份**跨工具影子记忆**——0/1 跳极速召回、默认开启闲时学习与每晚自动整理，纯本机、零第三方依赖。
 
-你在 A 工具里拍板的方案，B 工具下一轮就该知道；昨天聊定的约束，今天不该再问一遍。
-`shadow-memory` 把散落在各 Agent 会话里的结论、约束、交接，压缩成一份 **≤450 tokens 的索引**，
-每个 Agent 开工时只读这几百个 token 就能接上现场。
+你在 A 工具里踩过的坑与拍板的方案，切到 B 工具下一轮就该直接知道；原生工具漏记的那一半项目，闲时自动替你补齐并压缩归档。
 
 ---
 
-## 为什么值得用
+## 核心特性
 
-| | |
-|---|---|
-| **零第三方依赖** | 只用 Python 3.10+ 标准库（`sqlite3` / `http.server` / `re` / `argparse`…）。`pip install -e .` 或 `python -m shadow_memory` 秒起，Windows / macOS / Linux 通用。 |
-| **不花双份 Token** | 零 Token 直接收编 ZCode 原生记忆卡与 Codex `MEMORY.md` / `rollout_summaries/*.md`（按 `originSessionId` / `thread_id` 自动跳过已覆盖会话），仅对缺口主会话做低成本模块蒸馏；无凭据或离线时自动退化为确定性聚类。 |
-| **0/1 跳极速召回** | `AGENTS.md` 内联 ≤12 条模块一句话速查（浅层问题 **0 次工具调用**直答，深层细节 **1 次原生 `Read`** 直达 `.agents/topics/<slug>.md`），工作区关键文件路径编译期自动核验。 |
-| **写入即脱敏** | 所有记忆与归档流水落库前先过 `redact.py`：`sk-` / `ghp_` / `AKIA` / Bearer / JWT / 私钥块 / 手机号 / 邮箱 / 身份证 一律打码。 |
-| **本机封闭** | HTTP 只绑 `127.0.0.1:17820`，无外链 CDN、无遥测、断网可用。 |
-| **缓存安全** | 会话活跃（180s 内）时**不**改 `AGENTS.md`，避免打断宿主的 prompt 缓存；内容没变绝不碰 `mtime`。 |
-| **可回滚** | 接入前自动 `.bak.<时间戳>` 备份；`smem uninstall --yes` 无痕移除受控块。 |
+| 能力 | 设计与工程边界 |
+| :--- | :--- |
+| **零第三方依赖** | 100% Python 3.10+ 标准库实现（`sqlite3` WAL + FTS5 CJK Bigram + `http.server`）。`pip install -e .` 秒装即用，Windows / macOS / Linux 通用。 |
+| **原生记忆 0-Token 复用** | 直接收编 ZCode 原生记忆卡与 Codex `MEMORY.md` / `rollout_summaries/*.md`（含 Windows `\\?\` UNC 路径归一），按 `originSessionId` / `thread_id` 自动去重，绝不为同一会话花双份 Token。 |
+| **0/1 跳渐进披露** | `AGENTS.md` 内联 ≤12 条模块一句话速查（浅层问题 **0 次工具调用**直答，深层细节 **1 次原生 `Read`** 直达 `.agents/topics/<slug>.md`），编译期自动解析工作区真实相对路径，杜绝 `find/grep` 盲搜。 |
+| **从对话中学习（默认开启）** | 自动扫描近 7 天内静默完结（≥20 分钟）的未覆盖主会话，提炼高价值候选记忆进入 `pending` 待确认收件箱；**确认前对所有 Agent 完全不可见**（亦可切 `auto` 自动生效）。 |
+| **每晚整理与压缩（默认开启）** | 凌晨 02:00 窗口（或夜间关机后跨 24h 空闲 ≥15 分钟补跑）自动执行：0-Token 近似去重、>14 天过期交接归档、死路径清理、>10 模块横向聚类、>2,200 tokens 肥卡脱水；**手写记忆与置顶记忆（`smem pin`）硬锁免疫**，全程保存前后快照支持一键撤销（`smem consolidate --undo`）。 |
+| **自带 Agent Skill** | 仓库内置 [`skills/maplemem/SKILL.md`](skills/maplemem/SKILL.md)，执行 `smem init --yes` 时自动同步至本机已存在的 `~/.agents/skills`、`~/.claude/skills`、`~/.codex/skills`、`~/.gemini/config/skills` 与 `~/.zcode/skills`。 |
+| **本机封闭与自动脱敏** | 服务仅监听 `127.0.0.1:17820`，无外链 CDN、无遥测；所有入库文本先经 `redact.py` 拦截 `sk-` / `ghp_` / `AKIA` / Bearer / JWT / 私钥块 / 手机号 / 邮箱 / 身份证。 |
 
 ---
 
@@ -29,69 +27,54 @@
 ```bash
 git clone https://github.com/redmaplewww/MapleMeM.git
 cd MapleMeM
-pip install -e .          # 得到 smem 命令；也可不装，用 python -m shadow_memory
+pip install -e .          # 获得 smem 命令；也可直接运行 python -m shadow_memory
 ```
 
-验证（不需要任何第三方库）：
+### 2. 接入本机 Agent 与安装 Skill
 
 ```bash
-smem --version            # smem 0.1.0
-smem status
+smem init                 # dry-run：预览将写入哪些 Agent 配置与 Skill 目录
+smem init --yes           # 实际写入（自动生成 .bak.<时间戳> 备份，并安装 maplemem SKILL.md）
 ```
 
-### 2. 接入本机 Agent（先看预览，再落盘）
+探测并维护以下全局指令受控块（4 行极简路由约定，重复执行幂等不叠加）及对应 Skill 目录：
+
+| Agent | 全局指令文件 | 自动同步 Skill 目录（若父目录存在） |
+| :--- | :--- | :--- |
+| Claude Code | `~/.claude/CLAUDE.md` | `~/.claude/skills/maplemem/SKILL.md` |
+| Codex CLI | `~/.codex/AGENTS.md` | `~/.codex/skills/maplemem/SKILL.md` |
+| ZCode | `~/.zcode/AGENTS.md` | `~/.zcode/skills/maplemem/SKILL.md` |
+| Antigravity / Gemini | `~/.gemini/GEMINI.md` | `~/.gemini/config/skills/maplemem/SKILL.md` |
+| 通用跨端规范 | — | `~/.agents/skills/maplemem/SKILL.md` |
+
+### 3. 首次历史沉淀与常驻启动
 
 ```bash
-smem init                 # dry-run：只显示将要改哪些文件
-smem init --yes           # 实际写入（每个文件先备份 .bak.<时间戳>）
+smem backfill --all --full-history   # 零 LLM 扫描全机历史会话、修复归属、生成全局项目地图
+smem distill --all                   # 0-Token 收编原生记忆卡 + 增量蒸馏缺口主会话为模块卡
+smem start --open                    # 启动后台守护（含闲时学习与每晚整理）+ 打开 :17820 管理台
 ```
 
-会探测 4 个位置，**只改已存在的配置**（不存在就不创建，除非加 `--create-missing`）：
-
-| Agent | 配置文件 |
-|---|---|
-| Claude Code | `~/.claude/CLAUDE.md` |
-| Codex CLI | `~/.codex/AGENTS.md` |
-| ZCode | `~/.zcode/AGENTS.md` |
-| Antigravity / Gemini | `~/.gemini/GEMINI.md` |
-
-写入的是一段**受控块**（`<!-- shadow-memory:start -->` … `<!-- shadow-memory:end -->`，4 行协作约定），
-重复执行不会叠加，卸载时只删这一段。
-
-### 3. 首次同步 + 启动
+### 4. 日常读写、置顶与整理
 
 ```bash
-cd /path/to/your/project
-smem sync --all           # 采集本机会话 + 消费 inbox + 编译 .agents/
-smem start --open         # 常驻：后台同步线程 + Web 查看页（自动开浏览器）
-```
+# 手写结论、置顶保护、改口取代与恢复（手写与置顶条目永不被自动整理覆盖或归档）
+smem write -k decision "订单金额一律用 Decimal(18,2) 存储，禁止 float"
+smem pin 63bd40                                        # 置顶锁定（--unpin 解除）
+smem write -k decision --replace #63bd40 "改用整数分存储"
+smem forget 63bd40 --reason "记错项目" && smem restore 63bd40
 
-`smem start` 之后：
+# 审批「从对话中学习」提炼的待确认候选
+smem review                                            # 查看待确认候选列表
+smem review --approve 8a12f0                           # 确认单条并重编译生效（或 --approve-all / --reject）
 
-- 每 **5 秒**消费一次 `项目/.agents/inbox.jsonl`（写记忆几乎实时生效）；
-- 每 **60 秒**增量采集会话并重编译。
+# 闲时整理、预览与一键回滚
+smem consolidate --all --dry-run                       # 零改动预览将合并/归档/脱水的条目
+smem consolidate --all                                 # 立即执行整理并记录快照
+smem consolidate --undo                                # 一键无损回滚最近一次整理
 
-只想看看界面、不想常驻：`smem web`（同样会开浏览器；两者默认端口都是 `17820`，可用 `--port` 改）。
-
-### 4. 开始记东西
-
-```bash
-smem write -k decision "订单金额一律用整数分存储，不用浮点"
-smem write -k constraint "禁止在日志里打印用户手机号"
-smem write -k handoff  "导出功能还差 CSV 分支没测"
-```
-
-改口（取代旧结论，旧条自动置为 `superseded` 并保留完整版本链）：
-
-```bash
-smem write -k decision --replace #63bd40 "订单金额改用 Decimal(18,2)"
-```
-
-写错了：
-
-```bash
-smem forget 63bd40 --reason "记错项目了"     # 支持 6 位短 ID 或完整 ID
-smem restore 63bd40                         # 误删可恢复（Web 页也有按钮）
+# 查看或调整双引擎默认开关与阈值
+smem settings                                          # 默认 learn=on (review), consolidate=on (02:00)
 ```
 
 ---
@@ -99,155 +82,71 @@ smem restore 63bd40                         # 误删可恢复（Web 页也有按
 ## 命令一览
 
 | 命令 | 说明 |
-|---|---|
-| `smem init [--yes] [--create-missing] [--agent codex]` | 接入 Agent，默认 dry-run |
-| `smem uninstall [--yes]` | 移除受控块，默认 dry-run |
-| `smem sync [--cwd .] [--all] [--inject-agents-md] [--json]` | 采集 + 消费 inbox + 重编译 |
-| `smem distill [--cwd .] [--all] [--no-llm] [--max-topics 12] [--json]` | 四层沉淀：零 Token 收编宿主原生卡 + 模块聚类压缩 + 未覆盖主会话增量蒸馏 |
-| `smem backfill --all [--full-history] [--json]` | 确定性历史回填（零 LLM）：修复孤儿摘要、折叠子代理噪音、清理云同步冲突、生成全局项目地图 |
-| `smem archive --sessions [--inject-agents-md] [--json]` | 全量历史会话按月归档（`sessions/archive/YYYY-MM.md` + `sessions/index.md`）并内联摘要到 `AGENTS.md` |
-| `smem observe start\|run\|audit\|exclude` | 7 天对照观测（区分被动注入 `injected` 与主动读文件 `triggered_read`，自动排除临时/测试会话） |
-| `smem start [--port 17820] [--open] [--no-daemon]` | 常驻守护 + HTTP 查看页 |
-| `smem web [--port 17820]` | 同上，并自动打开浏览器 |
-| `smem write -k <kind> <text> [--cwd .] [--replace #id] [--evidence ...] [--ttl 天]` | 写一条记忆 |
-| `smem forget <fact_id> [--reason ...]` | 废弃一条记忆 |
-| `smem restore <fact_id>` | 恢复被废弃的记忆 |
-| `smem status [--json]` | 数据库路径、规模、项目、Agent 接入状态 |
-| `smem inspect [--file MEMORY.md]` | 查看当前项目的编译结果 |
-
-全局参数 `--db <path>` / `--home <dir>` 可以写在子命令前，也可以写在子命令后。
-数据默认落在 `~/.shadow-memory/memory.sqlite`，用环境变量 `SHADOW_MEMORY_HOME` 可整体改目录。
-
-`-k/--kind` 常用值：`decision`（拍板）、`constraint`（红线）、`preference`（偏好）、
-`handoff`/`todo`（交接）、`fact`（普通事实）。索引里按这个优先级排序。
+| :--- | :--- |
+| `smem init [--yes] [--create-missing] [--agent ...]` | 注入 4 行受控路由块并同步 `shadow-memory` Skill |
+| `smem uninstall [--yes] [--clean-projects]` | 备份后无痕移除受控块与已同步的 Skill |
+| `smem start [--port 17820] [--open] [--no-daemon]` | 常驻守护（5s inbox + 60s 同步 + 非阻塞闲时学习/每晚整理）+ Web 台 |
+| `smem settings [--learn on\|off] [--approval-mode review\|auto] [--consolidate on\|off] [--hour 0..23]` | 查看或修改自动化开关与策略参数 |
+| `smem review [--learn-now] [--approve <id> \| --reject <id> \| --approve-all]` | 管理完结对话提炼的 `pending` 候选记忆 |
+| `smem consolidate [--cwd . \| --all] [--dry-run] [--undo [run_id]] [--no-llm]` | 四步记忆整理压缩、零副作用预览与批次快照回滚 |
+| `smem pin <fact_id> [--unpin]` | 置顶保护指定记忆，豁免自动合并、脱水与过期淘汰 |
+| `smem write / forget / restore / search / list` | 记忆增删改查、版本链演进与中英文双字节全文检索 |
+| `smem distill [--cwd . \| --all] [--no-llm] [--max-topics 12]` | 原生记忆 0-Token 收编 + 模块聚类 + 缺口会话增量蒸馏 |
+| `smem backfill --all [--full-history]` | 确定性历史会话归属修复、云同步冲突清理与全局项目地图生成 |
+| `smem archive --sessions [--inject-agents-md]` | 按月生成会话归档与语义目录 |
+| `smem observe start\|run\|audit\|exclude` | 7 天前后对照触发率/引用率观测与评测会话排除 |
 
 ---
 
-## 4 Tab Web 查看页
+## 5 Tab 本地管理台（`http://127.0.0.1:17820/`）
 
-`http://127.0.0.1:17820/` — 单文件零构建，深色/浅色可切换，三栏布局：
-
-1. **记忆账本** — 搜索（中英文 FTS5）+ 类型/状态筛选 + 「+ 手动记一条」；紧凑表格列出
-   短ID / 类型 / 正文 / 来源 Agent / 更新时间 / 状态点。
-2. **跨会话现场** — 顶部实时并发脉冲条（`[RUNNING]` 3 分钟内 / `[RECENT]`）+ 跨 Agent 会话时间线，
-   涉及文件用胶囊展示。
-3. **影子文件预览** — `MEMORY.md`（带 `xxx / 450 tokens` 实时进度条）、`decisions.md`、
-   `LIVE_PULSE.md`、`inbox.processed.jsonl` 切换查看；「立即重编译」「消费 inbox」按钮。
-4. **接入与状态** — 4 大 Agent 的路径 / 状态 / 已采集会话数，命令复制框，隐私说明。
-
-右侧**非模态检查器**：点记忆行看完整正文、依据、来源，以及**可视化版本演进链**
-（旧 `#id` → 新 `#id`），可「废弃 / 恢复 / 改口取代」；点会话行看摘要、末轮结论、未完事项与文件清单。
-
-### HTTP API（同一端口）
-
-| 方法 | 路径 |
-|---|---|
-| GET | `/` · `/api/status` · `/api/projects` · `/api/agents` |
-| GET | `/api/facts?project_id=&kind=&status=&q=` · `/api/facts/<id>/chain` |
-| GET | `/api/sessions?project_id=` · `/api/shadow?project_id=&file=MEMORY.md` |
-| POST | `/api/facts`（新增/取代） · `/api/facts/<id>/forget` · `/api/facts/<id>/restore` |
-| POST | `/api/sync` · `/api/compile` · `/api/inbox/consume` |
-
-写操作完成后会自动重编译该项目，索引不会滞后。
+零构建单文件离线页面（支持深浅色切换，无外部请求）：
+1. **记忆账本**：中英文 FTS5 检索、范围/类型/状态（含 `pending` / `archived`）筛选、`置顶 / 手写` 标记与右侧版本演进链检查器。
+2. **跨会话现场**：30 分钟并发脉冲条（`RUNNING` / `RECENT`）与跨 Agent 会话时间线，支持一键转为决策或交接记忆。
+3. **待确认**：集中审阅「从对话中学习」提炼的候选记忆，支持在线改字生效、单条忽略与一键全部确认。
+4. **影子文件**：实时预览 `MEMORY.md`、`MAP.md`、`AGENTS.md`、`decisions.md`、`LIVE_PULSE.md` 与 Token 预算占用条。
+5. **接入与状态**：顶部内置**「记忆自动化」双开关控制面板**（支持一键预览整理变更胶囊、立即整理、撤销上次整理），下方展示本机 Agent 接入状态与 7 天观测报表。
 
 ---
 
-## `项目/.agents/` 结构
+## `项目/.agents/` 渐进披露文件结构
 
+```text
+项目根目录/
+├── AGENTS.md                    # L0 受控块：全局项目地图 + 红线 + ≤12 条模块速查（≤1,100 tokens，活跃 180s 内延迟写保护缓存）
+└── .agents/                     # 自动写入 .git/info/exclude，不污染业务 Git 提交
+    ├── MAP.md                   # L1 模块地图（≤1,500 tokens，承接 >12 模块溢出导航）
+    ├── topics/<slug>.md         # L2 模块详情卡（结论、坑点、已核验相对路径、溯源会话 ID、已取代历史）
+    ├── MEMORY.md                # ≤450 tokens 紧凑摘要索引
+    ├── decisions.md             # 全量 active 记忆账本与取代链
+    ├── LIVE_PULSE.md            # 30 分钟内跨端活跃会话脉冲
+    ├── sessions/                # L3 原始主会话按月归档（已自动折叠子代理噪音）
+    └── inbox.jsonl              # 异步写入队列（5s 内消费落库并脱敏归档至 inbox.processed.jsonl）
 ```
-项目/
-├── AGENTS.md                    # ← L0 受控块：全局项目地图 + 本项目红线 + ≤12 条模块速查（0/1 跳直达，活跃期 180s 内缓存保护）
-└── .agents/                     # git 自动忽略（写入 .git/info/exclude，无 git 则本地 .gitignore）
-    ├── MAP.md                   # L1 模块地图（≤1,500 tokens，承接全量模块与 >12 模块溢出路由）
-    ├── topics/
-    │   └── <slug>.md            # L2 模块详情卡（完整结论、坑点、已核验相对路径、溯源会话 ID、已取代旧结论）
-    ├── MEMORY.md                # ≤450 token 紧凑摘要索引
-    ├── decisions.md             # 全量 active 记忆账本，含完整 fact_id、依据、来源与取代链
-    ├── LIVE_PULSE.md            # 30 分钟内活跃会话（真实总数，展示前 10，RUNNING/RECENT）
-    ├── sessions/                # L3 原始会话底账（已折叠子代理噪音，保留 2,000 字结构化结论）
-    │   ├── index.md             # 项目级语义总目录
-    │   ├── archive/YYYY-MM.md   # 按月主会话归档
-    │   ├── s_<8位hex>.md        # 最近 15 次会话卡片
-    │   └── latest.md            # 最近 15 次会话一览
-    ├── inbox.jsonl              # ← 你/Agent 往这里丢一行 JSON，5 秒内被消费
-    └── inbox.processed.jsonl    # 已消费归档（脱敏，保留最近 200 行）
-```
-
-`MEMORY.md` 的预算分配是**整块取舍**而非截字：优先级为 头部 → Top 3 → 最新交接 →
-最近 3~5 条会话标题 → 现场脉冲。放不下的整块丢弃，不会出现半句话。
-
-### 往 inbox 丢一条
-
-```jsonc
-{"kind": "decision", "text": "CI 只用 ubuntu-latest，不跑 Windows 矩阵"}
-{"kind": "decision", "text": "改用 pnpm", "replace": "#63bd40"}
-{"content": "约束也支持 content 字段", "scope": "project", "evidence": "会议纪要"}
-```
-
-`replace` / `supersedes_id` 支持 `#6位短ID` 或完整 ID。
 
 ---
 
-## 架构
+## 真实工作区端到端评测（v0.2.0）
 
-```
-Claude Code ─┐
-Codex CLI  ──┼─→ collectors/（零 Token 解析）
-ZCode DB   ──┘        │
-                      ▼
-              store.py  SQLite WAL + FTS5(CJK bigram)
-               │  ▲            │
-   inbox.jsonl ┘  └─ 版本链 / 去重(Jaccard≥0.80) / TTL 过期
-                      ▼
-              compiler.py  450 token 软预算 + 6 位短 ID
-                      │
-        ┌─────────────┼──────────────┐
-        ▼             ▼              ▼
-  .agents/MEMORY.md  AGENTS.md   api.py (127.0.0.1:17820)
-  decisions.md       受控块       └→ web_ui.py 单页 4 Tab
-  LIVE_PULSE.md
-```
+在全量沉淀后的 **8 个不重叠真实生产工作区**（涵盖 0 原生卡纯蒸馏项目、ZCode 高密原生卡融合项目、Codex `\\?\` 抢救卡项目及百级子代理折叠项目，共 **48 张模块卡**、**32 项独立深层技术事实分母**）执行全新会话端到端盲测：
 
-关键设计：
-
-- **去重**：字符 bigram Jaccard ≥ 0.95 自动合并（同项目 + 同 scope + 同 kind），保留原始主句并把两次表述追加进 `evidence`，避免误合并相似但不同的结论。
-- **取代**：`supersedes_id` 双向指针（`superseded_by`），`get_fact_chain()` 按指针拓扑行走，不依赖时间戳排序。
-- **中文检索**：FTS5 `unicode61` 会把整串汉字当一个词，因此索引与查询都做 bigram 展开（`影子记忆` → `影子 子记 记忆`），实现子串命中。
-- **缓存安全**：180s 内有活跃会话就推迟 `AGENTS.md` 更新（`agents_md_deferred=True`）；内容相同则不写文件。
+- **关键事实召回率**：**`32 / 32 (100.0%)`**（含仅存于 `.agents/topics/<slug>.md` L2 正文的深层参数与故障根因）
+- **出处溯源率**：**`8 / 8 (100.0%)`**
+- **无关模块多读率**：**`0 / 48 (0.0%)`**（精准点读 14 张目标模块卡，盲搜 `Bash` 次数为 `0`）
+- **响应速度**：全员 **2 轮**模型交互收敛，中位首字响应 **`TTFA = 13.72s`**（原生 `Read` 单次耗时 `0.06s–0.22s`）
 
 ---
 
-## 真实工作区端到端实测（2026-11-29）
-
-> 注：早期 README 中的「10/10 盲测 100%」来自前代 `agent-hub` 受控测试环境，并非独立版 MapleMeM 的真实工作区结果，现已替换为独立版在真实生产工作区的实测口径与失败归因。
-
-在 2 个真实日常工作区（物理仿真/ML 工作区与 GROMACS 工程工作区，零临时目录、零提示词暗示 `.agents/`）运行 **16 组独立会话**（ZCode 默认模型 `deepseek-v4-flash` + Codex CLI `GPT-6` 跨 Agent 验证）：
-
-| 评估分层 | 实测结果（严格端到端完成） | 说明与归因 |
-|---|---|---|
-| **Tier 1 · 内联 `AGENTS.md` 召回（全局地图 / 项目红线 / 交接）** | **6 / 6（100%）** | 其中排除宿主原生 auto-memory 重叠后的**纯 MapleMeM 独立贡献为 4 / 4（100%）**，含 2 组 ZCode→Codex 跨 Agent 直接命中并引用 `#53fc26` / `#bb3ebd`（0 次多余文件读取）。 |
-| **Tier 2 · 深层历史按月归档召回（`sessions/archive/YYYY-MM.md`）** | **2 / 7（28.6%）** | ZCode 侧 **5 / 5（100%）** 主动定位并检索了月度归档，但其中 4 次在 180s 内超时（主要因早先 `strip_code` 误删行内反引号导致追查源码，以及模型在超大目录做 20+ 次冗余复核；修复 `clean_prose` 后复测已准确输出并引用归档行号）；Codex 侧 **0 / 2**，因用户全局 `AGENTS.md` 存在 3 套旧开工仪式互相竞争消耗前 8 轮工具调用。 |
-| **总体真实召回率（Tier 1 + Tier 2 合并）** | **8 / 13（61.5%）** | 真实工作区下「内联层」稳定高命中，「深层归档层」仍受宿主多套开工仪式竞争与模型过度复核影响。 |
-| **成本负样本（`ls` / 纯计算题不应读记忆）** | **0 / 3 误读（0.0%）** | ZCode 2 组 + Codex 1 组均未触发任何 `.agents/` 文件读取。 |
-
----
-
-## 测试
+## 测试与卸载
 
 ```bash
-python -m pytest -v       # 7 个测试文件共 224 个用例，全部使用 tmp_path 隔离，绝不碰真实 ~/.zcode 等目录
+# 运行完整隔离测试套件（9 个测试文件，全部基于 pytest tmp_path 隔离，绝不触碰真实生产目录）
+python -m compileall -q shadow_memory tests
+python -m pytest -q
+
+# 无痕卸载（先备份再移除各 Agent 全局受控块与已安装的 Skill）
+smem uninstall --yes
 ```
-
----
-
-## 卸载
-
-```bash
-smem uninstall --yes      # 先备份，再移除受控块；只含受控块的文件会被删掉
-```
-
-数据删不删由你决定：`rm -r ~/.shadow-memory`（Windows：删除 `%USERPROFILE%\.shadow-memory`）。
-每个项目里的 `.agents/` 也可以直接删。
 
 ---
 

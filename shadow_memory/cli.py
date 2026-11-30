@@ -14,7 +14,9 @@ from typing import Any, Dict, List, Optional
 from . import __version__
 from .attribution import resolve_source
 from .compiler import compile_project, consume_inbox, read_shadow_file
+from .consolidate import run_consolidation, undo_consolidation
 from .daemon import Daemon, run_sync
+from .learn import get_settings, run_learn_pass, update_settings
 from .onboard import apply_init, apply_uninstall, inspect_agents
 from .store import Store, resolve_db_path, resolve_home, safe_slug
 
@@ -149,6 +151,14 @@ def cmd_init(args) -> int:
                 print(_kv("", dim("backup → " + r["backup"])))
         else:
             print(_kv(r["agent"], dim("无变化")))
+    skills = result.get("skills") or []
+    if skills:
+        print()
+        print(bold("Skill 同步"))
+        for sk in skills:
+            act = sk.get("action") or "unchanged"
+            tag = dim("无变化") if act == "unchanged" else ok(act)
+            print(_kv("maplemem", f"{tag}  {dim(sk['path'])}"))
     if dry:
         print()
         print(dim("这是 dry-run。确认无误后运行： ") + accent(f"{PROG} init --yes"))
@@ -318,7 +328,7 @@ def cmd_status(args) -> int:
         counts = store.counts()
         projects = store.list_projects()
         live = _probe_daemon(17820)
-        print(bold(f"MapleMeM (shadow-memory) {__version__}"))
+        print(bold(f"MapleMem (shadow-memory) {__version__}"))
         print(_kv("守护服务", ok("运行中 · http://127.0.0.1:17820/") if live else warn("未运行（可用 smem start 启动）")))
         print(_kv("数据库", str(store.path)))
         print(_kv("数据目录", str(Path(store.path).parent)))
@@ -360,7 +370,7 @@ def cmd_web(args) -> int:
     if not args.no_daemon:
         daemon = Daemon(store, home=args.home).start()
     url = f"http://127.0.0.1:{args.port}/"
-    print(bold(f"shadow-memory {__version__}"))
+    print(bold(f"MapleMem (shadow-memory) {__version__}"))
     print(_kv("查看页", accent(url)))
     print(_kv("数据库", str(store.path)))
     print(_kv("守护线程", ok("运行中") if daemon else dim("已禁用")))
@@ -798,6 +808,165 @@ def cmd_inspect(args) -> int:
         store.close()
 
 
+def _on_off(value: str) -> bool:
+    return str(value or "").strip().lower() in ("on", "1", "true", "yes")
+
+
+def cmd_settings(args) -> int:
+    store = _store(args)
+    try:
+        changes: Dict[str, Any] = {}
+        if getattr(args, "learn", None) is not None:
+            changes["learn_from_sessions"] = _on_off(args.learn)
+        if getattr(args, "approval_mode", None) is not None:
+            changes["learn_approval_mode"] = args.approval_mode
+        if getattr(args, "idle_minutes", None) is not None:
+            changes["learn_idle_minutes"] = int(args.idle_minutes)
+        if getattr(args, "consolidate", None) is not None:
+            changes["nightly_consolidate"] = _on_off(args.consolidate)
+        if getattr(args, "hour", None) is not None:
+            changes["consolidate_hour"] = int(args.hour)
+        if getattr(args, "handoff_ttl", None) is not None:
+            changes["consolidate_handoff_ttl_days"] = int(args.handoff_ttl)
+        settings = update_settings(store, **changes) if changes else get_settings(store)
+        if args.json:
+            print(json.dumps({"ok": True, "settings": settings}, ensure_ascii=False, indent=2))
+            return 0
+        print(bold("记忆自动化设置"))
+        print(_kv("从对话中学习", "开启" if settings["learn_from_sessions"] else "关闭"))
+        print(_kv("审批模式", settings["learn_approval_mode"]))
+        print(_kv("静默阈值", f"{settings['learn_idle_minutes']} 分钟"))
+        print(_kv("每晚整理", "开启" if settings["nightly_consolidate"] else "关闭"))
+        print(_kv("整理窗口", f"{settings['consolidate_hour']}:00 起 3 小时"))
+        print(_kv("交接单 TTL", f"{settings['consolidate_handoff_ttl_days']} 天"))
+        print(_kv("每日 Token 预算", settings["consolidate_daily_token_budget"]))
+        return 0
+    finally:
+        store.close()
+
+
+def cmd_pin(args) -> int:
+    store = _store(args)
+    try:
+        fact = store.set_fact_pinned(args.fact_id, pinned=not args.unpin)
+        _recompile_after_fact(store, fact)
+        state = "取消置顶" if args.unpin else "已置顶保护"
+        if args.json:
+            print(json.dumps({"ok": True, "fact": fact, "pinned": not args.unpin}, ensure_ascii=False, indent=2))
+        else:
+            print(ok(f"✓ {state}") + f" {accent('#' + fact['fact_id'][:6])}")
+        return 0
+    except KeyError as exc:
+        print(bad("错误：" + str(exc)), file=sys.stderr)
+        return 2
+    finally:
+        store.close()
+
+
+def cmd_review(args) -> int:
+    store = _store(args)
+    try:
+        pid: Optional[str] = None
+        if getattr(args, "cwd", None):
+            pid = store.ensure_project(os.path.abspath(args.cwd))["project_id"]
+        learn_result = None
+        if args.learn_now:
+            learn_result = run_learn_pass(
+                store, project_id=pid, use_llm=False if args.no_llm else None
+            )
+        if args.approve:
+            result = store.approve_pending_fact(args.approve)
+            fact = store.get_fact(args.approve)
+            _recompile_after_fact(store, fact)
+            payload: Dict[str, Any] = {"ok": True, "action": "approve", **result}
+        elif args.reject:
+            result = store.reject_pending_fact(args.reject)
+            payload = {"ok": True, "action": "reject", **result}
+        elif args.approve_all:
+            pending = store.list_pending_facts(pid)
+            results = [store.approve_pending_fact(f["fact_id"]) for f in pending]
+            for f in pending:
+                _recompile_after_fact(store, store.get_fact(f["fact_id"]))
+            payload = {"ok": True, "action": "approve_all", "count": len(results), "results": results}
+        else:
+            pending = store.list_pending_facts(pid)
+            payload = {"ok": True, "count": len(pending), "pending": pending}
+        if learn_result is not None:
+            payload["learn"] = learn_result
+        if args.json:
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+        else:
+            if payload.get("action") == "approve":
+                print(ok("✓ 已确认生效") + f" {accent('#' + payload['short_id'])}")
+            elif payload.get("action") == "reject":
+                print(ok("✓ 已忽略") + f" {accent('#' + payload['short_id'])}")
+            elif payload.get("action") == "approve_all":
+                print(ok("✓ 已全部确认") + f" {payload['count']} 条")
+            else:
+                print(bold("待确认记忆") + dim(f"  {payload['count']} 条"))
+                for f in payload["pending"]:
+                    print(
+                        f"  {accent('#' + f['fact_id'][:6])} {dim('[' + str(f.get('kind')) + ']')} "
+                        f"{str(f.get('content') or '')[:110]}"
+                    )
+            if learn_result is not None:
+                print(_kv("本轮提取", f"{learn_result.get('facts_written', 0)} 条候选"))
+        return 0
+    except (KeyError, ValueError) as exc:
+        print(bad("错误：" + str(exc)), file=sys.stderr)
+        return 2
+    finally:
+        store.close()
+
+
+def cmd_consolidate(args) -> int:
+    store = _store(args)
+    try:
+        if args.undo is not None:
+            result = undo_consolidation(store, args.undo or None)
+            if args.json:
+                print(json.dumps(result, ensure_ascii=False, indent=2))
+            else:
+                print(
+                    ok("✓ 已撤销上次整理")
+                    + dim(f"  run={result['run_id']} · 还原 {result['items_restored']} 项")
+                )
+            return 0
+        pid: Optional[str] = None
+        if not args.all:
+            root = os.path.abspath(getattr(args, "cwd", None) or os.getcwd())
+            pid = store.ensure_project(root)["project_id"]
+        report = run_consolidation(
+            store,
+            project_id=pid,
+            dry_run=bool(args.dry_run),
+            use_llm=False if args.no_llm else None,
+        )
+        if args.json:
+            print(json.dumps(report, ensure_ascii=False, indent=2))
+        else:
+            prefix = "预览" if args.dry_run else "整理完成"
+            print(bold(prefix) + dim(f"  run={report.get('run_id') or '—'}"))
+            print(_kv("近似合并", report["facts_merged"]))
+            print(_kv("归档条目", report["items_archived"]))
+            print(_kv("模块压缩", report["topics_compacted"]))
+            print(_kv("肥卡脱水", report["cards_slimmed"]))
+            if args.dry_run and report.get("preview_actions"):
+                print(dim("  预览变更："))
+                for item in report["preview_actions"][:20]:
+                    print(
+                        dim(
+                            f"  · {item.get('action')} · {item.get('item') or item.get('item_type')}"
+                        )
+                    )
+        return 0
+    except (KeyError, ValueError) as exc:
+        print(bad("错误：" + str(exc)), file=sys.stderr)
+        return 2
+    finally:
+        store.close()
+
+
 # --- parser ------------------------------------------------------------------
 
 def build_parser() -> argparse.ArgumentParser:
@@ -814,7 +983,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = argparse.ArgumentParser(
         prog=PROG,
-        description="shadow-memory · 零依赖跨 Agent / 跨 Session 影子记忆服务",
+        description="MapleMem (shadow-memory) · 零依赖跨 Agent / 跨 Session 影子记忆服务",
         epilog=f"示例： {PROG} init --yes && {PROG} sync --all && {PROG} start --open",
     )
     p.add_argument("--version", action="version", version=f"{PROG} {__version__}")
@@ -987,6 +1156,41 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--max-topics", type=int, default=10, help="模块数上限（默认 10）")
     sp.add_argument("--json", action="store_true")
     sp.set_defaults(func=cmd_distill)
+
+    sp = sub.add_parser("settings", parents=[common], help="查看/修改记忆自动化设置（开关②③）")
+    sp.add_argument("--learn", choices=["on", "off"], default=None, help="从对话中学习开关")
+    sp.add_argument("--approval-mode", choices=["review", "auto"], default=None, help="审批模式")
+    sp.add_argument("--idle-minutes", type=int, default=None, help="会话静默阈值（分钟）")
+    sp.add_argument("--consolidate", choices=["on", "off"], default=None, help="每晚整理开关")
+    sp.add_argument("--hour", type=int, choices=range(0, 24), default=None, help="整理窗口起始小时")
+    sp.add_argument("--handoff-ttl", type=int, default=None, help="交接单 TTL（天）")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(func=cmd_settings)
+
+    sp = sub.add_parser("pin", parents=[common], help="置顶/取消置顶一条记忆（保护锁）")
+    sp.add_argument("fact_id")
+    sp.add_argument("--unpin", action="store_true", help="取消置顶")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(func=cmd_pin)
+
+    sp = sub.add_parser("review", parents=[common], help="查看待确认候选并审批")
+    sp.add_argument("--cwd", default=None, help="限定项目目录")
+    sp.add_argument("--learn-now", action="store_true", help="先跑一次对话提取")
+    sp.add_argument("--approve", default=None, help="确认生效指定 pending id")
+    sp.add_argument("--reject", default=None, help="忽略指定 pending id")
+    sp.add_argument("--approve-all", action="store_true", help="全部确认生效")
+    sp.add_argument("--no-llm", action="store_true", help="离线确定性提取")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(func=cmd_review)
+
+    sp = sub.add_parser("consolidate", parents=[common], help="闲时整理：去重/归档/压缩/撤销")
+    sp.add_argument("--cwd", default=None, help="项目根目录（默认当前目录）")
+    sp.add_argument("--all", action="store_true", help="所有已知项目")
+    sp.add_argument("--dry-run", action="store_true", help="只预览不改库不改盘")
+    sp.add_argument("--undo", nargs="?", const="", default=None, help="撤销上次整理（可指定 run_id）")
+    sp.add_argument("--no-llm", action="store_true", help="不使用 LLM（确定性脱水）")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(func=cmd_consolidate)
 
     return p
 

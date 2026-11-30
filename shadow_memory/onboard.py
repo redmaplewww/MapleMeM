@@ -29,6 +29,16 @@ TARGETS: Dict[str, str] = {
     "antigravity": ".gemini/GEMINI.md",
 }
 
+SKILL_ROOTS: tuple[str, ...] = (
+    ".agents/skills",
+    ".claude/skills",
+    ".codex/skills",
+    ".gemini/config/skills",
+    ".zcode/skills",
+)
+SKILL_NAME = "maplemem"
+LEGACY_SKILL_NAMES: tuple[str, ...] = ("shadow-memory",)
+
 AGENT_LABELS = {
     "claude-code": "Claude Code",
     "codex": "Codex CLI",
@@ -37,15 +47,112 @@ AGENT_LABELS = {
 }
 
 BLOCK_BODY = """{start}
-## Shadow Memory（0/1 跳渐进披露 · 禁盲搜）
+## Shadow Memory · MapleMem（0/1 跳渐进披露 · 禁盲搜 · 闲时自整理）
 - 查历史结论/文档/坑点：先看 `AGENTS.md` 内联「模块速查」；一句够答直接回，需细节直接用原生 `Read` 读对应 `.agents/topics/<slug>.md`（禁起 `Bash ls/cat/find` 探 `.agents/`，溢出模块见 `.agents/MAP.md`）。
 - 问「之前/当时」等历史结论且卡片已覆盖（含会话 ID 与已核验路径）时，直接据卡片作答并注明出处；仅当需核实现行代码变更时再定点 `Read` 源码。
-- 记结论 `smem write -k decision "结论"`；改口 `--replace #<短ID>`；废弃 `smem forget <短ID>`（禁写密钥/手机号/邮箱）。
+- 记结论 `smem write -k decision "结论"`；置顶保护 `smem pin <短ID>`；改口 `--replace #<短ID>`；废弃 `smem forget <短ID>`；审候选 `smem review`；整理 `smem consolidate`（禁写密钥/手机号/邮箱）。
 {end}"""
 
 
 def block_text() -> str:
     return BLOCK_BODY.format(start=MARKER_START, end=MARKER_END)
+
+
+def bundled_skill_text() -> str:
+    """Return the canonical ``SKILL.md`` shipped with shadow-memory."""
+    pkg_copy = Path(__file__).resolve().parent / "SKILL.md"
+    repo_copy = Path(__file__).resolve().parents[1] / "skills" / SKILL_NAME / "SKILL.md"
+    for candidate in (repo_copy, pkg_copy):
+        if candidate.is_file():
+            try:
+                return candidate.read_text(encoding="utf-8")
+            except OSError:
+                continue
+    return (
+        f"---\nname: {SKILL_NAME}\n"
+        "description: Cross-agent zero-dependency local shadow memory (MapleMeM).\n---\n\n"
+        + block_text()
+        + "\n"
+    )
+
+
+def sync_skills(
+    dry_run: bool = True,
+    *,
+    home: Optional[Path] = None,
+) -> List[Dict[str, Any]]:
+    """Install/refresh ``shadow-memory/SKILL.md`` into existing host skill roots."""
+    base = Path(home) if home else Path.home()
+    content = bundled_skill_text().rstrip("\n") + "\n"
+    synced: List[Dict[str, Any]] = []
+    seen_real: set = set()
+    for rel_root in SKILL_ROOTS:
+        root_dir = base / rel_root
+        if not root_dir.is_dir():
+            continue
+        try:
+            real_key = os.path.normcase(os.path.realpath(str(root_dir)))
+        except OSError:
+            real_key = os.path.normcase(str(root_dir))
+        if real_key in seen_real:
+            continue
+        seen_real.add(real_key)
+        dest = root_dir / SKILL_NAME / "SKILL.md"
+        existing = _read(dest) if dest.exists() else ""
+        if not dry_run:
+            for legacy in LEGACY_SKILL_NAMES:
+                leg_file = root_dir / legacy / "SKILL.md"
+                if leg_file.exists():
+                    leg_file.unlink(missing_ok=True)
+                    try:
+                        if leg_file.parent.is_dir() and not any(leg_file.parent.iterdir()):
+                            leg_file.parent.rmdir()
+                    except OSError:
+                        pass
+        if existing == content:
+            synced.append({"path": str(dest), "action": "unchanged", "changed": False})
+            continue
+        action = "update" if dest.exists() else "create"
+        if not dry_run:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_text(content, encoding="utf-8", newline="\n")
+        synced.append({"path": str(dest), "action": action, "changed": not dry_run})
+    return synced
+
+
+def uninstall_skills(
+    dry_run: bool = True,
+    *,
+    home: Optional[Path] = None,
+) -> List[Dict[str, Any]]:
+    """Remove installed ``maplemem/SKILL.md`` (and legacy aliases) from host skill roots."""
+    base = Path(home) if home else Path.home()
+    removed: List[Dict[str, Any]] = []
+    seen_real: set = set()
+    for rel_root in SKILL_ROOTS:
+        root_dir = base / rel_root
+        if not root_dir.is_dir():
+            continue
+        try:
+            real_key = os.path.normcase(os.path.realpath(str(root_dir)))
+        except OSError:
+            real_key = os.path.normcase(str(root_dir))
+        if real_key in seen_real:
+            continue
+        seen_real.add(real_key)
+        for sname in (SKILL_NAME, *LEGACY_SKILL_NAMES):
+            dest = root_dir / sname / "SKILL.md"
+            if not dest.exists():
+                continue
+            if not dry_run:
+                dest.unlink(missing_ok=True)
+                try:
+                    if dest.parent.is_dir() and not any(dest.parent.iterdir()):
+                        dest.parent.rmdir()
+                except OSError:
+                    pass
+            removed.append({"path": str(dest), "action": "delete-skill", "changed": not dry_run})
+    return removed
 
 
 def _path_for(agent: str, home: Optional[Path]) -> Path:
@@ -164,10 +271,12 @@ def apply_init(
             entry["preview"] = new_text
         results.append(entry)
 
+    skills = sync_skills(dry_run=dry_run, home=home) if agents is None else []
     return {
         "dry_run": dry_run,
         "changed": sum(1 for r in results if r.get("changed") or (dry_run and r.get("preview"))),
         "results": results,
+        "skills": skills,
     }
 
 
@@ -217,8 +326,10 @@ def apply_uninstall(
             entry["preview"] = new_text
         results.append(entry)
 
+    skills = uninstall_skills(dry_run=dry_run, home=home) if agents is None else []
     return {
         "dry_run": dry_run,
         "changed": sum(1 for r in results if r.get("changed") or (dry_run and "preview" in r)),
         "results": results,
+        "skills": skills,
     }

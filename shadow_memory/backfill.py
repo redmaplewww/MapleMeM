@@ -3,7 +3,7 @@
 Zero LLM calls, zero fabricated conclusions:
   * P1-1 / P1-2: repair orphan digests (project_id IS NULL) via longest registered
     root prefix; exclude Temp / AppData / UUID scratch workspaces from project map.
-  * P1-3: clean BaiduSyncdisk/cloud-sync conflict copies (``*.remote-*``) inside
+  * P1-3: clean cloud-sync conflict copies (``*.remote-*``) inside
     ``.agents/`` derivative trees.
   * P2-1: ``backfill_project_map`` — build a <=200-token global project map
     (name + root + recent activity + up to 3 top entry files) into ``scope='global'``.
@@ -31,7 +31,7 @@ _UUID_NAME_RX = re.compile(
     r"[0-9a-f]{32}|"
     r"\d{13}-[0-9a-f-]{8,}|"
     r"draft-[0-9a-f-]{8,}|"
-    r"familiar-[a-z0-9-]+)$",
+    r"sandbox-[a-z0-9-]+)$",
     re.I,
 )
 _NOISE_PARTS = ("eval", "smoke", "blind", "pytest", "zcode-dispatch", "bench")

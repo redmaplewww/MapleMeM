@@ -7,7 +7,7 @@ HTML = r"""<!DOCTYPE html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>MapleMeM · 跨 Agent 影子记忆工作台</title>
+<title>MapleMem · 跨 Agent 影子记忆工作台</title>
 <style>
 :root{
   --bg:#0b0e14; --panel:#11161f; --panel-2:#151b26; --line:#1f2733;
@@ -66,6 +66,7 @@ input:focus,select:focus,textarea:focus{border-color:var(--accent)}
 .btn.ok{color:var(--ok);border-color:rgba(34,197,94,.35)}
 .btn.block{width:100%}
 .btn.sm{padding:4px 8px;font-size:11px}
+.btn:disabled{opacity:.42;cursor:not-allowed;pointer-events:none}
 
 /* ---------- main ---------- */
 .main{display:flex;flex-direction:column;min-width:0;min-height:0;background:var(--bg)}
@@ -86,17 +87,17 @@ input:focus,select:focus,textarea:focus{border-color:var(--accent)}
 .toolbar .grow{flex:1;min-width:160px}
 .toolbar input.grow{width:100%}
 
-table{width:100%;border-collapse:collapse;font-size:12px}
+table{width:100%;border-collapse:collapse;font-size:12px;table-layout:fixed}
 th{text-align:left;font-weight:500;color:var(--fg-faint);font-size:10px;letter-spacing:.08em;
   text-transform:uppercase;padding:6px 8px;border-bottom:1px solid var(--line);position:sticky;top:0;
-  background:var(--bg);z-index:1}
-td{padding:7px 8px;border-bottom:1px solid var(--line);vertical-align:top}
+  background:var(--bg);z-index:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+td{padding:7px 8px;border-bottom:1px solid var(--line);vertical-align:top;overflow:hidden;text-overflow:ellipsis}
 tr.row{cursor:pointer}
 tr.row:hover td{background:var(--panel-2)}
 tr.row.sel td{background:var(--accent-soft)}
 .mono{font-family:var(--mono);font-size:11px}
 .id{font-family:var(--mono);font-size:11px;color:var(--accent);white-space:nowrap}
-.clip{max-width:640px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.clip{max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .chip{display:inline-block;padding:1px 7px;border-radius:9px;font-size:10px;border:1px solid var(--line);
   background:var(--panel-2);color:var(--fg-dim);white-space:nowrap}
 .chip.k{color:var(--violet);border-color:rgba(167,139,250,.3)}
@@ -177,6 +178,34 @@ pre.src{margin:0;padding:12px;border:1px solid var(--line);border-radius:6px;bac
 .chain .txt .meta{font-family:var(--mono);font-size:10px;color:var(--fg-faint);margin-top:2px}
 .actions{display:flex;gap:6px;flex-wrap:wrap;margin-top:4px}
 
+/* automation switches + review queue */
+.auto-card{padding:4px 14px}
+.auto-row{display:flex;align-items:center;justify-content:space-between;gap:14px;padding:12px 0;
+  border-bottom:1px solid var(--line)}
+.auto-row:last-of-type{border-bottom:none}
+.auto-main{display:flex;align-items:flex-start;gap:12px;min-width:0}
+.auto-title{font-size:12.5px;font-weight:600}
+.auto-sub{font-size:11px;color:var(--fg-dim);margin-top:2px;line-height:1.5}
+.auto-actions{display:flex;align-items:center;gap:7px;flex-wrap:wrap;flex:none}
+.switch{position:relative;display:inline-block;width:38px;height:22px;flex:none;margin-top:1px}
+.switch input{opacity:0;width:0;height:0;position:absolute}
+.switch .slider{position:absolute;cursor:pointer;inset:0;background:var(--panel-2);
+  border:1px solid var(--line);border-radius:22px;transition:.18s}
+.switch .slider:before{content:"";position:absolute;width:16px;height:16px;left:2px;top:2px;
+  background:var(--fg-faint);border-radius:50%;transition:.18s}
+.switch input:checked + .slider{background:var(--accent);border-color:var(--accent)}
+.switch input:checked + .slider:before{transform:translateX(16px);background:#fff}
+.rv-item{border:1px solid var(--line);border-radius:6px;background:var(--panel);padding:11px 12px;margin-bottom:10px}
+.rv-meta{display:flex;gap:8px;align-items:center;color:var(--fg-faint);font-size:10.5px;margin-bottom:6px;flex-wrap:wrap}
+.rv-content{width:100%;min-height:58px;resize:vertical;margin-bottom:8px}
+.rv-acts{display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end}
+.cons-preview{border-top:1px dashed var(--line);margin-top:10px;padding-top:9px;font-size:11px;color:var(--fg-dim)}
+.cons-preview .li{padding:3px 0;border-bottom:1px solid var(--line)}
+.tag-mini{display:inline-block;font-size:9.5px;padding:0 5px;border-radius:7px;border:1px solid var(--line);
+  color:var(--fg-faint);margin-left:4px}
+.st.pending i{background:var(--violet)}
+.st.archived i{background:var(--fg-faint)}
+
 /* modal */
 .mask{position:fixed;inset:0;background:rgba(0,0,0,.55);display:none;place-items:center;z-index:40;
   backdrop-filter:blur(1.5px)}
@@ -207,8 +236,8 @@ pre.src{margin:0;padding:12px;border:1px solid var(--line);border-radius:6px;bac
   <!-- ============ LEFT ============ -->
   <aside class="sidebar">
     <div class="brand">
-      <h1><span class="logo"></span>MapleMeM</h1>
-      <div class="sub" id="ver">v0.1.0 · 127.0.0.1</div>
+      <h1><span class="logo"></span>MapleMem</h1>
+      <div class="sub" id="ver">v0.2.0 · 127.0.0.1</div>
     </div>
     <div class="status-row"><span class="dot off" id="liveDot"></span><span id="liveTxt">连接中…</span></div>
     <div class="sec-label">项目</div>
@@ -224,6 +253,7 @@ pre.src{margin:0;padding:12px;border:1px solid var(--line);border-radius:6px;bac
       <div class="tabs">
         <button class="tab active" data-tab="facts">记忆账本<span class="n" id="nFacts">0</span></button>
         <button class="tab" data-tab="sessions">跨会话现场<span class="n" id="nSessions">0</span></button>
+        <button class="tab" data-tab="review">待确认<span class="n" id="nPending">0</span></button>
         <button class="tab" data-tab="shadow">影子文件</button>
         <button class="tab" data-tab="agents">接入与状态</button>
       </div>
@@ -251,7 +281,9 @@ pre.src{margin:0;padding:12px;border:1px solid var(--line);border-radius:6px;bac
         <select id="fStatus">
           <option value="">全部状态</option>
           <option value="active">active</option>
+          <option value="pending">pending（待确认）</option>
           <option value="superseded">superseded</option>
+          <option value="archived">archived（已归档）</option>
           <option value="forgotten">forgotten</option>
           <option value="expired">expired</option>
         </select>
@@ -277,6 +309,17 @@ pre.src{margin:0;padding:12px;border:1px solid var(--line);border-radius:6px;bac
         <tbody id="sessionsBody"></tbody>
       </table>
       <div class="empty-hint" id="sessionsEmpty" hidden>暂无跨 Agent 会话。确认已 `smem init --yes` 并同步过。</div>
+    </section>
+
+    <!-- Review queue -->
+    <section class="panel" id="panel-review" hidden>
+      <div class="toolbar">
+        <span class="mono" id="reviewCount" style="color:var(--fg-faint)">0 条待确认</span>
+        <div class="grow"></div>
+        <button class="btn sm primary" id="btnApproveAll">全部确认生效</button>
+      </div>
+      <div id="reviewList"></div>
+      <div class="empty-hint" id="reviewEmpty">暂无待确认候选。开启「从对话中学习」后，完成的对话会被提炼到这里，逐条确认后 Agent 才能看到。</div>
     </section>
 
     <!-- Tab 3 -->
@@ -305,6 +348,41 @@ pre.src{margin:0;padding:12px;border:1px solid var(--line);border-radius:6px;bac
     <!-- Tab 4 -->
     <section class="panel" id="panel-agents" hidden>
       <div class="cards">
+        <div class="card auto-card">
+          <h3>记忆自动化</h3>
+          <div class="auto-row">
+            <div class="auto-main">
+              <label class="switch"><input type="checkbox" id="swLearn"><span class="slider"></span></label>
+              <div>
+                <div class="auto-title">从对话中学习</div>
+                <div class="auto-sub">读完成的对话，找出值得记住的内容。每条都要你确认后 Agent 才会看到。</div>
+              </div>
+            </div>
+            <div class="auto-actions">
+              <select id="selApproval">
+                <option value="review">需确认后生效</option>
+                <option value="auto">自动生效</option>
+              </select>
+              <button class="btn sm" id="btnLearnNow">立即提取</button>
+            </div>
+          </div>
+          <div class="auto-row">
+            <div class="auto-main">
+              <label class="switch"><input type="checkbox" id="swConsolidate"><span class="slider"></span></label>
+              <div>
+                <div class="auto-title">每晚整理</div>
+                <div class="auto-sub">合并重复的记忆，归档过时的记忆。你写的和置顶的保持不变。</div>
+              </div>
+            </div>
+            <div class="auto-actions">
+              <button class="btn sm" id="btnConsPreview">预览整理</button>
+              <button class="btn sm" id="btnConsRun">立即整理</button>
+              <button class="btn sm" id="btnConsUndo">撤销上次整理</button>
+            </div>
+          </div>
+          <div class="auto-sub" id="consLast" style="padding-top:8px">最近整理：—</div>
+          <div id="consPreview"></div>
+        </div>
         <div class="card">
           <h3>本机 Agent 接入状态</h3>
           <div id="agentRows"></div>
@@ -406,7 +484,7 @@ pre.src{margin:0;padding:12px;border:1px solid var(--line);border-radius:6px;bac
 
 <script>
 "use strict";
-const S = { projectId:"", tab:"facts", facts:[], sessions:[], projects:[], shadowFile:"MEMORY.md", selectedFact:null };
+const S = { projectId:"", tab:"facts", facts:[], sessions:[], projects:[], pending:[], settings:{}, shadowFile:"MEMORY.md", selectedFact:null };
 
 const $ = (id) => document.getElementById(id);
 const el = (tag, cls, txt) => { const n=document.createElement(tag); if(cls)n.className=cls; if(txt!==undefined)n.textContent=txt; return n; };
@@ -459,7 +537,7 @@ async function loadProjects(){
 /* ---------- facts ---------- */
 function kindChip(k){ return '<span class="chip '+(esc(k))+'">'+esc(k)+'</span>'; }
 function stateDot(st){
-  const m={"active":"运行","superseded":"已取代","forgotten":"已废弃","expired":"已过期"};
+  const m={"active":"运行","pending":"待确认","superseded":"已取代","archived":"已归档","forgotten":"已废弃","expired":"已过期"};
   return '<span class="st '+esc(st)+'"><i></i>'+esc(m[st]||st)+'</span>';
 }
 async function loadFacts(){
@@ -480,7 +558,7 @@ async function loadFacts(){
       (f.source_session ? (" / "+String(f.source_session).slice(0,8)) : "");
     tr.innerHTML =
       '<td class="id">#'+esc(f.fact_id.slice(0,6))+'</td>'+
-      '<td>'+kindChip(f.kind)+'</td>'+
+      '<td>'+kindChip(f.kind)+(f.pinned?'<span class="tag-mini">置顶</span>':'')+(f.user_authored?'<span class="tag-mini">手写</span>':'')+'</td>'+
       '<td><div class="clip" title="'+esc(f.content)+'">'+esc(f.content)+'</div></td>'+
       '<td class="mono">'+esc(src)+'</td>'+
       '<td class="mono">'+esc((f.updated_at||"").slice(5,16).replace("T"," "))+'</td>'+
@@ -562,6 +640,119 @@ async function loadAgents(){
     right.innerHTML = st + ' <span class="mono" style="color:var(--fg-faint);margin-left:8px">'+a.sessions_count+' 会话</span>';
     row.append(left,right); box.appendChild(row);
   }
+}
+
+/* ---------- memory automation（开关②/③） ---------- */
+async function loadSettings(){
+  const d = await api("/api/settings");
+  S.settings = d.settings || {};
+  $("swLearn").checked = !!S.settings.learn_from_sessions;
+  $("selApproval").value = S.settings.learn_approval_mode || "review";
+  $("swConsolidate").checked = !!S.settings.nightly_consolidate;
+  $("nPending").textContent = d.pending_count || 0;
+  $("btnConsUndo").disabled = !d.undoable_run_id;
+  const r = (d.runs || [])[0];
+  $("consLast").textContent = r
+    ? ("最近整理：" + String(r.finished_at || r.started_at || "").slice(0,16).replace("T"," ") +
+       " · 合并 " + (r.facts_merged||0) + " / 归档 " + (r.items_archived||0) +
+       " / 压缩 " + (r.topics_compacted||0) + " / 脱水 " + (r.cards_slimmed||0) +
+       (r.undone ? "（已撤销）" : ""))
+    : "最近整理：—";
+}
+async function saveSetting(patch){
+  try{ await api("/api/settings",{method:"POST",body:JSON.stringify(patch)}); await loadSettings(); }
+  catch(e){ toast(e.message,true); await loadSettings(); }
+}
+async function loadReview(){
+  const p = new URLSearchParams();
+  if(S.projectId) p.set("project_id", S.projectId);
+  const suffix = p.toString() ? ("?"+p.toString()) : "";
+  const d = await api("/api/review"+suffix);
+  S.pending = d.facts || [];
+  $("nPending").textContent = S.pending.length;
+  $("reviewCount").textContent = S.pending.length + " 条待确认";
+  const box = $("reviewList"); box.innerHTML = "";
+  for(const f of S.pending){
+    const item = el("div","rv-item");
+    const meta = el("div","rv-meta");
+    meta.innerHTML = '<span class="id">#'+esc(f.fact_id.slice(0,6))+'</span>' + kindChip(f.kind) +
+      '<span>'+esc(f.project_id||"全局")+'</span><span>'+esc(f.source_agent||"—")+'</span>' +
+      '<span>'+esc((f.created_at||"").slice(0,16).replace("T"," "))+'</span>';
+    const orig = (f.content || "").trim();
+    const ta = el("textarea","rv-content"); ta.value = f.content || "";
+    const acts = el("div","rv-acts");
+    const bOk = el("button","btn sm primary","确认生效");
+    ta.oninput = ()=>{ bOk.textContent = ta.value.trim()!==orig ? "保存修改并生效" : "确认生效"; };
+    bOk.onclick = ()=>decideReview(f.fact_id,"approve",ta.value);
+    const bNo = el("button","btn sm danger","忽略");
+    bNo.onclick = ()=>decideReview(f.fact_id,"reject");
+    acts.append(bOk,bNo);
+    item.append(meta,ta,acts);
+    box.appendChild(item);
+  }
+  $("reviewEmpty").hidden = S.pending.length > 0;
+  $("btnApproveAll").disabled = S.pending.length === 0;
+}
+async function decideReview(id, action, content){
+  try{
+    const body = {action, fact_id:id};
+    if(content !== undefined) body.content = content;
+    await api("/api/review/decide",{method:"POST",body:JSON.stringify(body)});
+    toast(action==="approve" ? "已确认生效" : "已忽略");
+    await loadReview(); await loadSettings();
+    if(S.tab==="facts") await loadFacts();
+  }catch(e){ toast(e.message,true); }
+}
+async function learnNow(){
+  const b = $("btnLearnNow"); b.disabled = true; b.textContent = "提取中…";
+  try{
+    const d = await api("/api/consolidate/run",{method:"POST",body:JSON.stringify({
+      learn_now:true, learn_only:true, project_id:S.projectId||undefined
+    })});
+    toast("已提取 "+(((d.learn||{}).facts_written)||0)+" 条候选");
+    await loadSettings();
+    if(S.tab==="review") await loadReview();
+  }catch(e){ toast(e.message,true); }
+  finally{ b.disabled=false; b.textContent="立即提取"; }
+}
+const ACT_LABELS = {
+  merge_fact:"重复合并", merge_evidence:"证据归并", merge_topic:"模块合并",
+  archive_handoff:"过期归档", archive_handoff_topic:"交接归档",
+  prune_dead_path:"清理死路径", compact_topic:"超量聚类", slim_card:"肥卡脱水"
+};
+function renderConsPreview(d){
+  const box = $("consPreview"); box.innerHTML = "";
+  const summary = el("div","cons-preview",
+    "合并 "+(d.facts_merged||0)+" · 归档 "+(d.items_archived||0)+" · 模块压缩 "+(d.topics_compacted||0)+
+    " · 肥卡脱水 "+(d.cards_slimmed||0)+" · 清理死路径 "+(d.paths_cleaned||0));
+  box.appendChild(summary);
+  for(const it of (d.preview_actions||[]).slice(0,24)){
+    const row = el("div","li");
+    row.style.cssText = "padding:4px 0;border-bottom:1px solid var(--line);font-size:11.5px;display:flex;gap:8px;align-items:center";
+    const lbl = ACT_LABELS[it.action] || it.action || "整理";
+    row.innerHTML = '<span class="chip">'+esc(lbl)+'</span><span class="clip">'+esc(it.item||it.item_type||"")+'</span>';
+    box.appendChild(row);
+  }
+}
+async function consRun(dry){
+  try{
+    const d = await api("/api/consolidate/run",{method:"POST",body:JSON.stringify({
+      dry_run:dry, project_id:S.projectId||undefined
+    })});
+    renderConsPreview(d);
+    toast(dry ? "预览完成" : "整理完成");
+    await loadSettings();
+    if(!dry && S.tab==="facts") await loadFacts();
+  }catch(e){ toast(e.message,true); }
+}
+async function consUndo(){
+  try{
+    const d = await api("/api/consolidate/undo",{method:"POST",body:"{}"});
+    toast("已撤销上次整理 · 还原 "+d.items_restored+" 项");
+    $("consPreview").innerHTML = "";
+    await loadSettings();
+    if(S.tab==="facts") await loadFacts();
+  }catch(e){ toast(e.message,true); }
 }
 
 /* ---------- observe（7 天触发率 / 准确率看板） ---------- */
@@ -704,6 +895,23 @@ async function showFact(fid){
     const bForget = el("button","btn sm danger", f.status==="forgotten"?"恢复":"废弃");
     bForget.onclick = ()=>toggleForget(f);
     acts.append(bOld,bForget);
+    const bPin = el("button","btn sm", f.pinned ? "取消置顶" : "置顶保护");
+    bPin.onclick = async ()=>{
+      try{
+        await api("/api/facts/"+encodeURIComponent(f.fact_id)+"/pin",{method:"POST",
+          body:JSON.stringify({pinned:!f.pinned})});
+        toast(f.pinned ? "已取消置顶" : "已置顶保护");
+        await loadFacts(); await showFact(f.fact_id);
+      }catch(e){ toast(e.message,true); }
+    };
+    acts.appendChild(bPin);
+    if(f.status==="pending"){
+      const bOk = el("button","btn sm primary","确认生效");
+      bOk.onclick = ()=>decideReview(f.fact_id,"approve",f.content);
+      const bNo = el("button","btn sm danger","忽略");
+      bNo.onclick = ()=>decideReview(f.fact_id,"reject");
+      acts.append(bOk,bNo);
+    }
     body.appendChild(acts);
   }catch(e){ $("inspBody").innerHTML='<div class="empty-hint">'+esc(e.message)+'</div>'; }
 }
@@ -787,19 +995,22 @@ async function refreshAll(){
   try{
     if(S.tab==="facts") await loadFacts();
     if(S.tab==="sessions") await loadSessions();
+    if(S.tab==="review") await loadReview();
     if(S.tab==="shadow") await loadShadow();
-    if(S.tab==="agents"){ await loadAgents(); await loadObserve(); }
+    if(S.tab==="agents"){ await loadAgents(); await loadSettings(); await loadObserve(); }
   }catch(e){ toast(e.message,true); }
   finally{ refreshing=false; }
 }
 function switchTab(name){
   S.tab=name;
   document.querySelectorAll(".tab").forEach(t=>t.classList.toggle("active", t.dataset.tab===name));
-  ["facts","sessions","shadow","agents"].forEach(k=>{ $("panel-"+k).hidden = (k!==name); });
+  ["facts","sessions","review","shadow","agents"].forEach(k=>{ $("panel-"+k).hidden = (k!==name); });
   if(name==="sessions") loadSessions().catch(e=>toast(e.message,true));
+  if(name==="review") loadReview().catch(e=>toast(e.message,true));
   if(name==="shadow") loadShadow().catch(e=>toast(e.message,true));
   if(name==="agents"){
     loadAgents().catch(e=>toast(e.message,true));
+    loadSettings().catch(e=>toast(e.message,true));
     loadObserve().catch(e=>toast(e.message,true));
   }
   if(name==="facts") loadFacts().catch(e=>toast(e.message,true));
@@ -854,9 +1065,26 @@ $("btnObsScan").onclick = async ()=>{
 $("btnObsStart").onclick = async ()=>{
   if(!confirm("把当前时刻锁定为「配置分界线」？此前的 7 天将作为基线，已有的分界线和基线会被覆盖。")) return;
   try{
-    const d=await api("/api/observe/scan",{method:"POST",body:JSON.stringify({reset:true})});
+    const d = await api("/api/observe/scan",{method:"POST",body:JSON.stringify({reset:true})});
     renderObserve(d.report||{});
     toast("已锁定分界线，基线扫描完成");
+  }catch(e){ toast(e.message,true); }
+};
+/* memory automation wiring */
+$("swLearn").onchange = ()=>saveSetting({learn_from_sessions:$("swLearn").checked});
+$("selApproval").onchange = ()=>saveSetting({learn_approval_mode:$("selApproval").value});
+$("swConsolidate").onchange = ()=>saveSetting({nightly_consolidate:$("swConsolidate").checked});
+$("btnLearnNow").onclick = ()=>learnNow();
+$("btnConsPreview").onclick = ()=>consRun(true);
+$("btnConsRun").onclick = ()=>consRun(false);
+$("btnConsUndo").onclick = ()=>consUndo();
+$("btnApproveAll").onclick = async ()=>{
+  try{
+    const d = await api("/api/review/decide",{method:"POST",body:JSON.stringify({
+      action:"approve_all", project_id:S.projectId||undefined
+    })});
+    toast("已全部确认 "+d.count+" 条");
+    await loadReview(); await loadSettings();
   }catch(e){ toast(e.message,true); }
 };
 document.querySelectorAll("[data-copy]").forEach(b=>b.onclick=async ()=>{
@@ -873,6 +1101,7 @@ $("btnTheme").onclick = ()=>{
 (function boot(){
   try{ const t=localStorage.getItem("smem-theme"); if(t) document.documentElement.dataset.theme=t; }catch(e){}
   loadStatus().catch(()=>{});
+  loadSettings().catch(()=>{});
   loadProjects().then(()=>refreshAll()).catch(e=>toast(e.message,true));
   setInterval(()=>{ loadStatus().catch(()=>{}); }, 15000);
   setInterval(()=>{ if(S.tab==="sessions") loadSessions().catch(()=>{}); }, 20000);

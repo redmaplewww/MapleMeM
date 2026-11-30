@@ -22,10 +22,50 @@ from typing import Any, Dict, List, Optional
 from .backfill import clean_sync_conflicts, is_noise_project_path
 from .collectors import collect_all
 from .compiler import compile_project, consume_inbox, inbox_paths
+from .consolidate import run_consolidation, should_run_nightly
+from .learn import get_settings, run_learn_pass
 from .store import Store
 
 INBOX_INTERVAL = 5.0
 SYNC_INTERVAL = 60.0
+AUTO_LEARN_INTERVAL = 300.0
+
+
+def run_automation_tick(
+    store: Store,
+    *,
+    home: Optional[Path] = None,
+    now: Optional[Any] = None,
+    state: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """One switch-②/③ automation beat (shared by the daemon and tests)."""
+    settings = get_settings(store)
+    state = state if state is not None else {}
+    report: Dict[str, Any] = {"learn": None, "consolidate": None}
+    clock = time.time()
+
+    if settings.get("learn_from_sessions"):
+        last = state.get("last_learn_at")
+        if last is None or clock - float(last) >= AUTO_LEARN_INTERVAL:
+            try:
+                report["learn"] = run_learn_pass(store, home=home)
+            except Exception as exc:  # pragma: no cover - defensive
+                report["learn"] = {"error": f"{type(exc).__name__}: {exc}"}
+            state["last_learn_at"] = clock
+        else:
+            report["learn"] = {
+                "skipped": "throttle",
+                "next_in_seconds": round(AUTO_LEARN_INTERVAL - (clock - float(last)), 1),
+            }
+
+    if settings.get("nightly_consolidate") and should_run_nightly(store, settings, now):
+        try:
+            report["consolidate"] = run_consolidation(store, trigger="daemon")
+        except Exception as exc:  # pragma: no cover - defensive
+            report["consolidate"] = {"error": f"{type(exc).__name__}: {exc}"}
+        state["last_consolidate_at"] = clock
+    state["runs"] = int(state.get("runs") or 0) + 1
+    return report
 
 
 def _inbox_has_content(root: Path) -> bool:
@@ -145,6 +185,11 @@ class Daemon:
         self.last_error: Optional[str] = None
         self.inbox_runs = 0
         self.sync_runs = 0
+        self.automation_runs = 0
+        self.last_automation_at: Optional[float] = None
+        self._automation_state: Dict[str, Any] = {}
+        self._auto_lock = threading.Lock()
+        self._auto_thread: Optional[threading.Thread] = None
 
     # -- public -------------------------------------------------------------
 
@@ -160,6 +205,8 @@ class Daemon:
         self._stop.set()
         if self._thread:
             self._thread.join(timeout)
+        if self._auto_thread and self._auto_thread.is_alive():
+            self._auto_thread.join(timeout)
 
     @property
     def running(self) -> bool:
@@ -171,8 +218,10 @@ class Daemon:
             "running": self.running,
             "inbox_runs": self.inbox_runs,
             "sync_runs": self.sync_runs,
+            "automation_runs": self.automation_runs,
             "last_inbox_ago": None if self.last_inbox_at is None else round(now - self.last_inbox_at, 1),
             "last_sync_ago": None if self.last_sync_at is None else round(now - self.last_sync_at, 1),
+            "last_automation_ago": None if self.last_automation_at is None else round(now - self.last_automation_at, 1),
             "last_error": self.last_error,
             "inbox_interval": self.inbox_interval,
             "sync_interval": self.sync_interval,
@@ -204,14 +253,50 @@ class Daemon:
         self.last_sync_at = time.time()
         return report
 
+    def run_automation_tick(self, now: Optional[Any] = None) -> Dict[str, Any]:
+        """Switch ② learning beat + switch ③ nightly consolidation check."""
+        try:
+            report = run_automation_tick(
+                self.store,
+                home=self.home,
+                now=now,
+                state=self._automation_state,
+            )
+        except Exception as exc:  # pragma: no cover - defensive
+            self.last_error = f"{type(exc).__name__}: {exc}"
+            report = {"error": self.last_error}
+        self.automation_runs += 1
+        self.last_automation_at = time.time()
+        return report
+
+    def _spawn_automation_bg(self) -> None:
+        """Run automation off the 5s inbox fast-path so LLM calls never stall inbox writes."""
+        if not self._auto_lock.acquire(blocking=False):
+            return
+
+        def _worker() -> None:
+            try:
+                self.run_automation_tick()
+            finally:
+                self._auto_lock.release()
+
+        self._auto_thread = threading.Thread(target=_worker, name="smem-automation", daemon=True)
+        self._auto_thread.start()
+
     def _loop(self) -> None:
         next_sync = 0.0
+        next_auto = 15.0  # slight initial settle after boot
+        boot = time.time()
         while not self._stop.is_set():
             try:
                 self.run_inbox_tick()
             except Exception:  # pragma: no cover
                 self.last_error = traceback.format_exc(limit=2)
-            if time.time() >= next_sync:
+            now = time.time()
+            if now >= next_sync:
                 self.run_sync_tick()
                 next_sync = time.time() + self.sync_interval
+            if now - boot >= next_auto:
+                self._spawn_automation_bg()
+                next_auto = (time.time() - boot) + self.sync_interval
             self._stop.wait(self.inbox_interval)

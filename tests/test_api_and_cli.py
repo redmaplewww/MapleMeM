@@ -408,10 +408,12 @@ def test_cli_help_exits_zero(capsys):
 
 
 def test_cli_version(capsys):
+    from shadow_memory import __version__
+
     with pytest.raises(SystemExit) as exc:
         cli.main(["--version"])
     assert exc.value.code == 0
-    assert "smem 0.1.0" in capsys.readouterr().out
+    assert f"smem {__version__}" in capsys.readouterr().out
 
 
 def test_cli_no_args_prints_help(capsys):

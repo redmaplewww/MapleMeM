@@ -8,7 +8,7 @@ shadow the ``shadow_memory.redact`` submodule and break ``import
 shadow_memory.redact``.
 """
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 from .redact import contains_secret, redact as redact_text  # noqa: F401
 from .store import (  # noqa: F401

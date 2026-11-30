@@ -590,9 +590,9 @@ def test_extract_paths_and_topic_key_files_are_clean(store, proj):
     """M1: prose after a path must not leak backticks / CJK punctuation."""
     from shadow_memory.collectors.common import extract_paths
 
-    paths = extract_paths("见 I:/空爆/dir/_build`，可复现；另见 C:/x/y.py。")
+    paths = extract_paths("见 D:/仿真平台/dir/_build`，可复现；另见 C:/x/y.py。")
     joined = "|".join(paths)
-    assert "I:/空爆/dir/_build" in joined
+    assert "D:/仿真平台/dir/_build" in joined
     assert "C:/x/y.py" in joined
     assert "`" not in joined
     for ch in "，。；：、（）":
@@ -603,9 +603,9 @@ def test_extract_paths_and_topic_key_files_are_clean(store, proj):
         slug="clean-key-files",
         title="路径清洗",
         one_liner="路径清洗验证",
-        key_files=["I:/空爆/dir/_build`，可复现", "C:/x/y.py。", "I:/", "I:/空爆/a.py"],
+        key_files=["D:/仿真平台/dir/_build`，可复现", "C:/x/y.py。", "D:/", "D:/仿真平台/a.py"],
     )
-    assert topic["key_files"] == ["I:/空爆/dir/_build", "C:/x/y.py", "I:/空爆/a.py"]
+    assert topic["key_files"] == ["D:/仿真平台/dir/_build", "C:/x/y.py", "D:/仿真平台/a.py"]
 
 
 def test_merge_one_liner_keeps_later_core_baseline():

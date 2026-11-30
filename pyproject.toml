@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "shadow-memory"
-version = "0.1.0"
-description = "零依赖跨 Agent / 跨 Session 影子记忆服务（本机 SQLite + FTS5 + 单文件查看页）"
+version = "0.2.0"
+description = "零依赖跨 Agent / 跨 Session 影子记忆服务（0/1 跳渐进披露 + 闲时学习与自动整理压缩）"
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }
@@ -31,13 +31,14 @@ test = ["pytest>=7"]
 smem = "shadow_memory.cli:main"
 
 [project.urls]
-Homepage = "https://github.com/example/shadow-memory"
+Homepage = "https://github.com/redmaplewww/MapleMeM"
+Repository = "https://github.com/redmaplewww/MapleMeM"
 
 [tool.setuptools]
 packages = ["shadow_memory", "shadow_memory.collectors"]
 
 [tool.setuptools.package-data]
-shadow_memory = ["py.typed"]
+shadow_memory = ["py.typed", "SKILL.md"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

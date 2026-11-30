@@ -39,6 +39,12 @@ STATUS_ACTIVE = "active"
 STATUS_SUPERSEDED = "superseded"
 STATUS_FORGOTTEN = "forgotten"
 STATUS_EXPIRED = "expired"
+STATUS_PENDING = "pending"
+STATUS_ARCHIVED = "archived"
+
+# Sources that mean "a human typed this" — such rows are never machine-merged,
+# machine-archived or machine-expired.
+USER_SOURCE_AGENTS = ("user", "manual", "web", "cli")
 
 MERGE_THRESHOLD = 0.95
 SHORT_ID_LEN = 6
@@ -171,6 +177,21 @@ def similarity(a: str, b: str) -> float:
     return len(A & B) / len(A | B)
 
 
+def is_protected(row: Optional[Dict[str, Any]]) -> bool:
+    """True for rows automation may never reword, merge away, archive or expire.
+
+    A row is protected when it is pinned, explicitly marked as human-authored,
+    or attributed to a human channel (``user`` / ``manual`` / ``web`` / ``cli``).
+    """
+    if not row:
+        return False
+    if int(row.get("pinned") or 0) == 1:
+        return True
+    if int(row.get("user_authored") or 0) == 1:
+        return True
+    return str(row.get("source_agent") or "").strip().lower() in USER_SOURCE_AGENTS
+
+
 _SLUG_RX = re.compile(r"[^a-z0-9]+")
 
 
@@ -197,7 +218,7 @@ def _clean_key_file(raw: str) -> str:
     return text
 
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS project (
@@ -223,7 +244,9 @@ CREATE TABLE IF NOT EXISTS memory_fact (
     ttl_days       INTEGER,
     created_at     TEXT NOT NULL,
     updated_at     TEXT NOT NULL,
-    forget_reason  TEXT
+    forget_reason  TEXT,
+    pinned         INTEGER DEFAULT 0,
+    user_authored  INTEGER DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_fact_project ON memory_fact(project_id, status);
 CREATE INDEX IF NOT EXISTS idx_fact_kind    ON memory_fact(kind);
@@ -301,9 +324,54 @@ CREATE TABLE IF NOT EXISTS memory_topic (
     source_kind   TEXT DEFAULT 'session',
     priority      INTEGER DEFAULT 50,
     status        TEXT NOT NULL DEFAULT 'active',
-    updated_at    TEXT NOT NULL
+    updated_at    TEXT NOT NULL,
+    pinned        INTEGER DEFAULT 0,
+    user_authored INTEGER DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_topic_project ON memory_topic(project_id, status);
+
+-- Switch ②/③ support tables.  ``app_setting`` stores typed settings as text;
+-- ``learned_session`` is the zero-double-billing ledger that stops a finished
+-- session from ever being distilled twice.
+CREATE TABLE IF NOT EXISTS app_setting (
+    key        TEXT PRIMARY KEY,
+    value      TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS learned_session (
+    session_key TEXT PRIMARY KEY,
+    project_id  TEXT,
+    status      TEXT NOT NULL,
+    created_at  TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS consolidation_run (
+    run_id           TEXT PRIMARY KEY,
+    project_id       TEXT,
+    trigger          TEXT NOT NULL DEFAULT 'manual',
+    dry_run          INTEGER DEFAULT 0,
+    started_at       TEXT NOT NULL,
+    finished_at      TEXT,
+    facts_merged     INTEGER DEFAULT 0,
+    items_archived   INTEGER DEFAULT 0,
+    topics_compacted INTEGER DEFAULT 0,
+    cards_slimmed    INTEGER DEFAULT 0,
+    undone           INTEGER DEFAULT 0,
+    details_json     TEXT DEFAULT '{}'
+);
+
+CREATE TABLE IF NOT EXISTS consolidation_item (
+    item_id     TEXT PRIMARY KEY,
+    run_id      TEXT NOT NULL,
+    item_type   TEXT NOT NULL,
+    item_key    TEXT NOT NULL,
+    project_id  TEXT,
+    before_json TEXT,
+    after_json  TEXT,
+    created_at  TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_consolidation_item_run ON consolidation_item(run_id);
 """
 
 _FTS_SCHEMA = """
@@ -352,6 +420,7 @@ class Store:
             except sqlite3.OperationalError:
                 self.fts_enabled = False
             self._migrate_observe_event()
+            self._migrate_v3()
             self._conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
 
     # Columns added after 0.1.0.  ``CREATE TABLE IF NOT EXISTS`` cannot evolve an
@@ -379,6 +448,52 @@ class Store:
                 self._conn.execute(f"ALTER TABLE observe_event ADD COLUMN {name} {ddl}")
             except sqlite3.OperationalError:  # pragma: no cover - concurrent upgrade
                 pass
+
+    # --- v3 (switch ②/③) ---------------------------------------------------
+
+    _FACT_V3_MIGRATIONS = (
+        ("pinned", "INTEGER DEFAULT 0"),
+        ("user_authored", "INTEGER DEFAULT 0"),
+    )
+    _TOPIC_V3_MIGRATIONS = (
+        ("pinned", "INTEGER DEFAULT 0"),
+        ("user_authored", "INTEGER DEFAULT 0"),
+    )
+
+    def _add_columns(self, table: str, migrations: Iterable[tuple[str, str]]) -> None:
+        try:
+            cols = {r[1] for r in self._conn.execute(f"PRAGMA table_info({table})")}
+        except sqlite3.Error:  # pragma: no cover - defensive
+            return
+        for name, ddl in migrations:
+            if name in cols:
+                continue
+            try:
+                self._conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {ddl}")
+            except sqlite3.OperationalError:  # pragma: no cover - concurrent upgrade
+                pass
+
+    def _migrate_v3(self) -> None:
+        """Idempotently upgrade a v2 database to the v3 protection schema."""
+        self._add_columns("memory_fact", self._FACT_V3_MIGRATIONS)
+        self._add_columns("memory_topic", self._TOPIC_V3_MIGRATIONS)
+        # Existing human-written rows become protected automatically.
+        self._conn.execute(
+            "UPDATE memory_fact SET user_authored=1 "
+            "WHERE COALESCE(user_authored,0)=0 AND "
+            "LOWER(COALESCE(source_agent,'')) IN ('user','manual','web','cli')"
+        )
+        try:
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_fact_pinned "
+                "ON memory_fact(pinned, user_authored)"
+            )
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_topic_pinned "
+                "ON memory_topic(pinned, user_authored)"
+            )
+        except sqlite3.OperationalError:  # pragma: no cover - defensive
+            pass
 
     @contextmanager
     def transaction(self):
@@ -508,23 +623,39 @@ class Store:
         ttl_days: Optional[int] = None,
         supersedes_id: Optional[str] = None,
         force_new: bool = False,
+        status: str = STATUS_ACTIVE,
     ) -> Dict[str, Any]:
         content = redact((content or "").strip())
         evidence = redact((evidence or "").strip())
         if not content:
             raise ValueError("content must not be empty")
 
+        fact_status = str(status or STATUS_ACTIVE).strip().lower()
+        if fact_status not in (
+            STATUS_ACTIVE,
+            STATUS_PENDING,
+            STATUS_SUPERSEDED,
+            STATUS_FORGOTTEN,
+            STATUS_EXPIRED,
+            STATUS_ARCHIVED,
+        ):
+            raise ValueError(f"unknown fact status: {status!r}")
+        # A pending candidate is quarantined: it must never merge into or
+        # supersede a live memory before a human approves it.
+        quarantined = fact_status == STATUS_PENDING
+        is_user_source = str(source_agent or "").strip().lower() in USER_SOURCE_AGENTS
+
         result: Dict[str, Any] = {"status": "created", "fact_id": None}
         with self._write_lock:
             # 1. explicit supersede
             replace_target: Optional[str] = None
-            if supersedes_id:
+            if supersedes_id and not quarantined:
                 replace_target = self.resolve_fact_id(supersedes_id)
 
-            # 2. implicit dedupe (bigram Jaccard)
-            if replace_target is None and not force_new:
+            # 2. implicit dedupe (bigram Jaccard), never against protected rows
+            if replace_target is None and not force_new and not quarantined:
                 best_id, best_sim = None, 0.0
-                q = "SELECT fact_id, content FROM memory_fact WHERE status='active' AND scope=? AND kind=?"
+                q = "SELECT fact_id, content, pinned, user_authored, source_agent FROM memory_fact WHERE status='active' AND scope=? AND kind=?"
                 params: List[Any] = [scope, kind]
                 if project_id:
                     q += " AND project_id=?"
@@ -532,6 +663,8 @@ class Store:
                 else:
                     q += " AND project_id IS NULL"
                 for row in self._conn.execute(q, params).fetchall():
+                    if is_protected(dict(row)) and not is_user_source:
+                        continue
                     sim = similarity(content, row["content"])
                     if sim > best_sim:
                         best_id, best_sim = row["fact_id"], sim
@@ -549,12 +682,13 @@ class Store:
                 INSERT INTO memory_fact(
                     fact_id, scope, project_id, kind, content, evidence, confidence,
                     status, supersedes_id, superseded_by, source_agent, source_session,
-                    ttl_days, created_at, updated_at, forget_reason
-                ) VALUES (?,?,?,?,?,?,?,'active',?,NULL,?,?,?,?,?,NULL)
+                    ttl_days, created_at, updated_at, forget_reason, pinned, user_authored
+                ) VALUES (?,?,?,?,?,?,?,?,?,NULL,?,?,?,?,?,NULL,0,?)
                 """,
                 (
                     fid, scope, project_id, kind, content, evidence, float(confidence),
-                    replace_target, source_agent, source_session, ttl_days, now, now,
+                    fact_status, replace_target, source_agent, source_session,
+                    ttl_days, now, now, 1 if is_user_source else 0,
                 ),
             )
             self._fts_upsert(fid, content)
@@ -761,11 +895,13 @@ class Store:
         now = utcnow()
         expired = 0
         rows = self._conn.execute(
-            "SELECT fact_id, created_at, ttl_days FROM memory_fact "
-            "WHERE status='active' AND ttl_days IS NOT NULL AND ttl_days > 0"
+            "SELECT fact_id, created_at, ttl_days, pinned, user_authored, source_agent "
+            "FROM memory_fact WHERE status='active' AND ttl_days IS NOT NULL AND ttl_days > 0"
         ).fetchall()
         with self._write_lock:
             for r in rows:
+                if is_protected(dict(r)):
+                    continue
                 created = parse_iso(r["created_at"])
                 if created and created + timedelta(days=int(r["ttl_days"])) <= now:
                     self._conn.execute(
@@ -784,8 +920,387 @@ class Store:
             "projects": one("SELECT COUNT(*) FROM project"),
             "facts_active": one("SELECT COUNT(*) FROM memory_fact WHERE status='active'"),
             "facts_total": one("SELECT COUNT(*) FROM memory_fact"),
+            "facts_pending": one("SELECT COUNT(*) FROM memory_fact WHERE status='pending'"),
+            "facts_pinned": one("SELECT COUNT(*) FROM memory_fact WHERE pinned=1"),
             "sessions": one("SELECT COUNT(*) FROM session_digest"),
         }
+
+    # -- switch ②/③: settings, pending review, pinning, batches -------------
+
+    def app_settings(self) -> Dict[str, str]:
+        rows = self._conn.execute("SELECT key, value FROM app_setting").fetchall()
+        return {r["key"]: r["value"] for r in rows}
+
+    def get_app_setting(self, key: str, default: Optional[str] = None) -> Optional[str]:
+        row = self._conn.execute(
+            "SELECT value FROM app_setting WHERE key=?", (str(key),)
+        ).fetchone()
+        return row["value"] if row else default
+
+    def set_app_settings(self, values: Dict[str, Any]) -> Dict[str, str]:
+        now = iso()
+        with self._write_lock:
+            for key, value in values.items():
+                if value is None:
+                    continue
+                if isinstance(value, bool):
+                    stored = "true" if value else "false"
+                else:
+                    stored = str(value)
+                self._conn.execute(
+                    "INSERT INTO app_setting(key, value, updated_at) VALUES (?,?,?) "
+                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
+                    (str(key), stored, now),
+                )
+        return self.app_settings()
+
+    def approve_pending_fact(
+        self,
+        fact_id: str,
+        *,
+        content: Optional[str] = None,
+        kind: Optional[str] = None,
+        confidence: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """Promote one ``pending`` candidate to ``active``.
+
+        Supplying edited ``content`` marks the row human-authored so later
+        automatic consolidation can never touch it.
+        """
+        fid = self.resolve_fact_id(fact_id)
+        row = self.get_fact(fid)
+        if not row:
+            raise KeyError(f"no fact matches {fact_id!r}")
+        if str(row.get("status") or "") != STATUS_PENDING:
+            raise ValueError(f"fact {fid[:6]} is not pending")
+        fields: Dict[str, Any] = {"status": STATUS_ACTIVE, "updated_at": iso()}
+        if content is not None and str(content).strip():
+            cleaned = redact(str(content).strip())
+            orig = str(row.get("content") or "").strip()
+            fields["content"] = cleaned
+            if cleaned != orig:
+                fields["user_authored"] = 1
+        if kind is not None and str(kind).strip():
+            fields["kind"] = str(kind).strip()
+        if confidence is not None:
+            fields["confidence"] = float(confidence)
+        self.update_fact(fid, **fields)
+        out = self.get_fact(fid) or {}
+        return {
+            "fact_id": fid,
+            "short_id": fid[:SHORT_ID_LEN],
+            "status": out.get("status"),
+            "user_authored": int(out.get("user_authored") or 0),
+        }
+
+    def reject_pending_fact(self, fact_id: str, reason: str = "rejected by user") -> Dict[str, Any]:
+        fid = self.resolve_fact_id(fact_id)
+        row = self.get_fact(fid)
+        if not row:
+            raise KeyError(f"no fact matches {fact_id!r}")
+        if str(row.get("status") or "") != STATUS_PENDING:
+            raise ValueError(f"fact {fid[:6]} is not pending")
+        self.update_fact(
+            fid,
+            status=STATUS_FORGOTTEN,
+            forget_reason=redact(reason or ""),
+            updated_at=iso(),
+        )
+        out = self.get_fact(fid) or {}
+        return {
+            "fact_id": fid,
+            "short_id": fid[:SHORT_ID_LEN],
+            "status": out.get("status"),
+        }
+
+    def list_pending_facts(self, project_id: Optional[str] = None) -> List[Dict[str, Any]]:
+        if project_id:
+            rows = self._conn.execute(
+                "SELECT * FROM memory_fact WHERE status=? AND project_id=? "
+                "ORDER BY created_at DESC, fact_id",
+                (STATUS_PENDING, project_id),
+            ).fetchall()
+        else:
+            rows = self._conn.execute(
+                "SELECT * FROM memory_fact WHERE status=? ORDER BY created_at DESC, fact_id",
+                (STATUS_PENDING,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def set_fact_pinned(self, fact_id: str, pinned: bool = True) -> Dict[str, Any]:
+        fid = self.resolve_fact_id(fact_id)
+        if not self.get_fact(fid):
+            raise KeyError(f"no fact matches {fact_id!r}")
+        self.update_fact(fid, pinned=1 if pinned else 0, updated_at=iso())
+        return self.get_fact(fid) or {}
+
+    def resolve_topic_id(self, token: str) -> str:
+        t = str(token or "").strip()
+        if not t:
+            raise KeyError("empty topic id")
+        row = self._conn.execute(
+            "SELECT topic_id FROM memory_topic WHERE topic_id=?", (t,)
+        ).fetchone()
+        if row:
+            return row["topic_id"]
+        rows = self._conn.execute(
+            "SELECT topic_id FROM memory_topic WHERE topic_id LIKE ?", (t + "%",)
+        ).fetchall()
+        if not rows:
+            raise KeyError(f"no topic matches {token!r}")
+        if len(rows) > 1:
+            raise KeyError(f"ambiguous topic id {token!r} ({len(rows)} matches)")
+        return rows[0]["topic_id"]
+
+    def set_topic_pinned(self, topic_id: str, pinned: bool = True) -> Dict[str, Any]:
+        tid = self.resolve_topic_id(topic_id)
+        now = iso()
+        with self._write_lock:
+            cur = self._conn.execute(
+                "UPDATE memory_topic SET pinned=?, updated_at=? WHERE topic_id=?",
+                (1 if pinned else 0, now, tid),
+            )
+            if not cur.rowcount:
+                raise KeyError(f"no topic matches {topic_id!r}")
+        row = self._conn.execute(
+            "SELECT * FROM memory_topic WHERE topic_id=?", (tid,)
+        ).fetchone()
+        return self._decode_topic_row(row) if row else {}
+
+    def update_fact(self, fact_id: str, **fields: Any) -> Optional[Dict[str, Any]]:
+        """Low-level field update used by approval/pin/consolidation + undo."""
+        allowed = {
+            "content", "evidence", "confidence", "status", "supersedes_id",
+            "superseded_by", "source_agent", "source_session", "ttl_days",
+            "created_at", "updated_at", "forget_reason", "pinned", "user_authored",
+        }
+        payload = {k: v for k, v in fields.items() if k in allowed}
+        if not payload:
+            return self.get_fact(fact_id)
+        if "content" in payload and payload["content"] is not None:
+            payload["content"] = redact(str(payload["content"]))
+        if "evidence" in payload and payload["evidence"] is not None:
+            payload["evidence"] = redact(str(payload["evidence"]))
+        with self._write_lock:
+            sets = ", ".join(f"{k}=?" for k in payload)
+            self._conn.execute(
+                f"UPDATE memory_fact SET {sets} WHERE fact_id=?",
+                tuple(payload.values()) + (fact_id,),
+            )
+            if "content" in payload:
+                self._fts_upsert(fact_id, str(payload["content"] or ""))
+        return self.get_fact(fact_id)
+
+    def update_topic(self, topic_id: str, **fields: Any) -> Optional[Dict[str, Any]]:
+        allowed = {
+            "slug", "title", "category", "one_liner", "body_md", "superseded_md",
+            "key_files", "source_refs", "source_kind", "priority", "status",
+            "updated_at", "pinned", "user_authored",
+        }
+        payload: Dict[str, Any] = {}
+        for key, value in fields.items():
+            if key not in allowed:
+                continue
+            if key in ("key_files", "source_refs") and isinstance(value, (list, tuple)):
+                value = json.dumps(list(value), ensure_ascii=False)
+            if key in ("body_md", "superseded_md", "title", "one_liner") and value is not None:
+                value = redact(str(value))
+            payload[key] = value
+        if not payload:
+            return self.find_topic_by_id(topic_id)
+        with self._write_lock:
+            sets = ", ".join(f"{k}=?" for k in payload)
+            self._conn.execute(
+                f"UPDATE memory_topic SET {sets} WHERE topic_id=?",
+                tuple(payload.values()) + (topic_id,),
+            )
+        return self.find_topic_by_id(topic_id)
+
+    def find_topic_by_id(self, topic_id: str) -> Optional[Dict[str, Any]]:
+        row = self._conn.execute(
+            "SELECT * FROM memory_topic WHERE topic_id=?", (topic_id,)
+        ).fetchone()
+        return self._decode_topic_row(row) if row else None
+
+    def delete_fact_row(self, fact_id: str) -> None:
+        with self._write_lock:
+            self._conn.execute("DELETE FROM memory_fact WHERE fact_id=?", (fact_id,))
+            try:
+                self._conn.execute("DELETE FROM memory_fact_fts WHERE fact_id=?", (fact_id,))
+            except sqlite3.OperationalError:  # pragma: no cover - FTS unavailable
+                pass
+
+    def delete_topic_row(self, topic_id: str) -> None:
+        with self._write_lock:
+            self._conn.execute("DELETE FROM memory_topic WHERE topic_id=?", (topic_id,))
+
+    # -- learned_session ledger --------------------------------------------
+
+    def mark_learned_session(
+        self, session_key: str, project_id: Optional[str], status: str = "processed"
+    ) -> None:
+        with self._write_lock:
+            self._conn.execute(
+                "INSERT INTO learned_session(session_key, project_id, status, created_at) "
+                "VALUES (?,?,?,?) ON CONFLICT(session_key) DO UPDATE SET "
+                "project_id=excluded.project_id, status=excluded.status",
+                (str(session_key), project_id, str(status), iso()),
+            )
+
+    def get_learned_session(self, session_key: str) -> Optional[Dict[str, Any]]:
+        row = self._conn.execute(
+            "SELECT * FROM learned_session WHERE session_key=?", (str(session_key),)
+        ).fetchone()
+        return dict(row) if row else None
+
+    # -- consolidation run/item snapshots ----------------------------------
+
+    def create_consolidation_run(
+        self,
+        *,
+        project_id: Optional[str] = None,
+        trigger: str = "manual",
+        dry_run: bool = False,
+        details: Optional[Dict[str, Any]] = None,
+        started_at: Optional[str] = None,
+    ) -> str:
+        run_id = uuid.uuid4().hex[:16]
+        with self._write_lock:
+            self._conn.execute(
+                "INSERT INTO consolidation_run(run_id, project_id, trigger, dry_run, "
+                "started_at, finished_at, details_json) VALUES (?,?,?,?,?,?,?)",
+                (
+                    run_id, project_id, str(trigger), 1 if dry_run else 0,
+                    started_at or iso(), None,
+                    json.dumps(details or {}, ensure_ascii=False),
+                ),
+            )
+        return run_id
+
+    def finish_consolidation_run(
+        self,
+        run_id: str,
+        *,
+        facts_merged: int = 0,
+        items_archived: int = 0,
+        topics_compacted: int = 0,
+        cards_slimmed: int = 0,
+        details: Optional[Dict[str, Any]] = None,
+        finished_at: Optional[str] = None,
+    ) -> None:
+        with self._write_lock:
+            self._conn.execute(
+                "UPDATE consolidation_run SET finished_at=?, facts_merged=?, "
+                "items_archived=?, topics_compacted=?, cards_slimmed=?, details_json=? "
+                "WHERE run_id=?",
+                (
+                    finished_at or iso(), int(facts_merged), int(items_archived),
+                    int(topics_compacted), int(cards_slimmed),
+                    json.dumps(details or {}, ensure_ascii=False), run_id,
+                ),
+            )
+
+    def add_consolidation_item(
+        self,
+        run_id: str,
+        *,
+        item_type: str,
+        item_key: str,
+        project_id: Optional[str],
+        before: Optional[Dict[str, Any]],
+        after: Optional[Dict[str, Any]],
+    ) -> str:
+        item_id = uuid.uuid4().hex[:16]
+        with self._write_lock:
+            self._conn.execute(
+                "INSERT INTO consolidation_item(item_id, run_id, item_type, item_key, "
+                "project_id, before_json, after_json, created_at) VALUES (?,?,?,?,?,?,?,?)",
+                (
+                    item_id, run_id, str(item_type), str(item_key), project_id,
+                    json.dumps(before, ensure_ascii=False) if before is not None else None,
+                    json.dumps(after, ensure_ascii=False) if after is not None else None,
+                    iso(),
+                ),
+            )
+        return item_id
+
+    def list_consolidation_items(self, run_id: str) -> List[Dict[str, Any]]:
+        rows = self._conn.execute(
+            "SELECT * FROM consolidation_item WHERE run_id=? ORDER BY created_at, item_id",
+            (run_id,),
+        ).fetchall()
+        out: List[Dict[str, Any]] = []
+        for r in rows:
+            d = dict(r)
+            for key in ("before_json", "after_json"):
+                try:
+                    d[key] = json.loads(d[key]) if d.get(key) else None
+                except (ValueError, TypeError):
+                    d[key] = None
+            out.append(d)
+        return out
+
+    def list_consolidation_runs(self, limit: int = 10) -> List[Dict[str, Any]]:
+        rows = self._conn.execute(
+            "SELECT * FROM consolidation_run ORDER BY COALESCE(finished_at, started_at) DESC "
+            "LIMIT ?",
+            (int(limit),),
+        ).fetchall()
+        out = []
+        for r in rows:
+            d = dict(r)
+            try:
+                d["details"] = json.loads(d.get("details_json") or "{}")
+            except (ValueError, TypeError):
+                d["details"] = {}
+            out.append(d)
+        return out
+
+    def get_consolidation_run(self, run_id: str) -> Optional[Dict[str, Any]]:
+        row = self._conn.execute(
+            "SELECT * FROM consolidation_run WHERE run_id=?", (str(run_id),)
+        ).fetchone()
+        if not row:
+            return None
+        d = dict(row)
+        try:
+            d["details"] = json.loads(d.get("details_json") or "{}")
+        except (ValueError, TypeError):
+            d["details"] = {}
+        return d
+
+    def latest_undoable_run(self) -> Optional[Dict[str, Any]]:
+        """Latest non-undone batch that actually contains snapshots.
+
+        A later idempotent run with zero changes must not shadow the last run
+        that genuinely modified something.
+        """
+        row = self._conn.execute(
+            "SELECT r.* FROM consolidation_run r WHERE r.undone=0 AND r.dry_run=0 "
+            "AND EXISTS (SELECT 1 FROM consolidation_item i WHERE i.run_id=r.run_id) "
+            "ORDER BY COALESCE(r.finished_at, r.started_at) DESC LIMIT 1"
+        ).fetchone()
+        return dict(row) if row else None
+
+    def mark_consolidation_run_undone(self, run_id: str) -> None:
+        with self._write_lock:
+            self._conn.execute(
+                "UPDATE consolidation_run SET undone=1 WHERE run_id=?", (str(run_id),)
+            )
+
+    def last_successful_consolidation(self, project_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
+        if project_id:
+            row = self._conn.execute(
+                "SELECT * FROM consolidation_run WHERE undone=0 AND dry_run=0 AND project_id=? "
+                "ORDER BY COALESCE(finished_at, started_at) DESC LIMIT 1",
+                (project_id,),
+            ).fetchone()
+        else:
+            row = self._conn.execute(
+                "SELECT * FROM consolidation_run WHERE undone=0 AND dry_run=0 "
+                "ORDER BY COALESCE(finished_at, started_at) DESC LIMIT 1"
+            ).fetchone()
+        return dict(row) if row else None
 
     # -- session digests ----------------------------------------------------
 
@@ -871,8 +1386,8 @@ class Store:
     ) -> List[Dict[str, Any]]:
         """Digests for one project **and** every session executed under its tree.
 
-        A workspace such as ``F:\\Zcode\\工业一体机`` hosts many sub-repos, so
-        ``session_digest.project_id`` alone would miss most of its history.
+        A monorepo workspace such as ``D:\\Workspaces\\platform-suite`` hosts many
+        sub-repos, so ``session_digest.project_id`` alone would miss most history.
         """
         root_abs = os.path.abspath(str(root))
         patterns = [root_abs + os.sep + "%"]
@@ -977,10 +1492,24 @@ class Store:
         now = iso()
         with self._write_lock:
             row = self._conn.execute(
-                "SELECT topic_id FROM memory_topic WHERE project_id=? AND slug=? "
+                "SELECT * FROM memory_topic WHERE project_id=? AND slug=? "
                 "ORDER BY CASE WHEN status='active' THEN 0 ELSE 1 END, updated_at DESC LIMIT 1",
                 (project_id, slug),
             ).fetchone()
+            if row and is_protected(dict(row)):
+                existing = self._decode_topic_row(row)
+                merged_files = list(dict.fromkeys(list(existing.get("key_files") or []) + files))[:12]
+                merged_refs = list(dict.fromkeys(list(existing.get("source_refs") or []) + refs))[:50]
+                if merged_files != existing.get("key_files") or merged_refs != existing.get("source_refs"):
+                    self._conn.execute(
+                        "UPDATE memory_topic SET key_files=?, source_refs=? WHERE topic_id=?",
+                        (
+                            json.dumps(merged_files, ensure_ascii=False),
+                            json.dumps(merged_refs, ensure_ascii=False),
+                            existing["topic_id"],
+                        ),
+                    )
+                return {**existing, "key_files": merged_files, "source_refs": merged_refs}
             payload = {
                 "project_id": project_id,
                 "slug": slug,
@@ -1021,13 +1550,13 @@ class Store:
         if status in (None, "", "all"):
             rows = self._conn.execute(
                 "SELECT * FROM memory_topic WHERE project_id=? "
-                "ORDER BY priority DESC, updated_at DESC, slug",
+                "ORDER BY pinned DESC, user_authored DESC, priority DESC, updated_at DESC, slug",
                 (project_id,),
             ).fetchall()
         else:
             rows = self._conn.execute(
                 "SELECT * FROM memory_topic WHERE project_id=? AND status=? "
-                "ORDER BY priority DESC, updated_at DESC, slug",
+                "ORDER BY pinned DESC, user_authored DESC, priority DESC, updated_at DESC, slug",
                 (project_id, status),
             ).fetchall()
         return [self._decode_topic_row(r) for r in rows]
@@ -1052,12 +1581,17 @@ class Store:
         project_id: Optional[str] = None,
         max_age_days: int = 7,
     ) -> int:
-        """Expire handoff/todo facts older than ``max_age_days`` so L0 stays fresh."""
+        """Expire handoff/todo facts older than ``max_age_days`` so L0 stays fresh.
+
+        Human-authored and pinned rows are never auto-expired (protection lock).
+        """
         cutoff = iso(utcnow() - timedelta(days=max(0, int(max_age_days))))
         now = iso()
         sql = (
             "UPDATE memory_fact SET status=?, updated_at=? "
-            "WHERE status='active' AND kind IN ('handoff','todo') AND created_at < ?"
+            "WHERE status='active' AND kind IN ('handoff','todo') AND created_at < ? "
+            "AND COALESCE(pinned,0)=0 AND COALESCE(user_authored,0)=0 "
+            "AND LOWER(COALESCE(source_agent,'')) NOT IN ('user','manual','web','cli')"
         )
         params: List[Any] = [STATUS_EXPIRED, now, cutoff]
         if project_id:

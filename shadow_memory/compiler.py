@@ -137,7 +137,13 @@ def _resolve_project(store: Store, project) -> Dict[str, Any]:
 def _rank_facts(facts: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
     def key(f: Dict[str, Any]):
         rank = _KIND_RANK.get(str(f.get("kind") or "").lower(), 5)
-        return (rank, -float(f.get("confidence") or 0.0), -len(f.get("content") or ""))
+        return (
+            -int(f.get("pinned") or 0),
+            -int(f.get("user_authored") or 0),
+            rank,
+            -float(f.get("confidence") or 0.0),
+            -len(f.get("content") or ""),
+        )
 
     return sorted(facts, key=key)
 
@@ -202,8 +208,17 @@ def render_index(
             )
         global_lines.append("")
 
-    # --- Top 3: prefer short, high-priority project facts so every line stays complete
-    top_pool = [f for f in proj_ranked if len(_one_line(f.get("content") or "")) <= 200]
+    # --- Top 3: pinned/hand-written entries always get a slot; otherwise
+    # prefer short, high-priority project facts so every line stays complete.
+    priority_pool = [
+        f for f in proj_ranked
+        if int(f.get("pinned") or 0) or int(f.get("user_authored") or 0)
+    ]
+    top_pool = list(priority_pool)
+    top_pool += [
+        f for f in proj_ranked
+        if f not in top_pool and len(_one_line(f.get("content") or "")) <= 200
+    ]
     top_pool += [f for f in proj_ranked if f not in top_pool]
     top3 = top_pool[:3]
     top_lines = ["## 红线 · Top 3"]
@@ -482,7 +497,12 @@ def render_map_md(
 
     ordered = sorted(
         [t for t in topics if str(t.get("status") or "active") == "active"],
-        key=lambda t: (-int(t.get("priority") or 50), str(t.get("slug") or "")),
+        key=lambda t: (
+            -int(t.get("pinned") or 0),
+            -int(t.get("user_authored") or 0),
+            -int(t.get("priority") or 50),
+            str(t.get("slug") or ""),
+        ),
     )
 
     def entries(with_files: bool) -> List[str]:
@@ -771,7 +791,12 @@ def agents_block(
     ]
     ordered_topics = sorted(
         active_topics,
-        key=lambda t: (-int(t.get("priority") or 50), str(t.get("slug") or "")),
+        key=lambda t: (
+            -int(t.get("pinned") or 0),
+            -int(t.get("user_authored") or 0),
+            -int(t.get("priority") or 50),
+            str(t.get("slug") or ""),
+        ),
     )
     total_topics = len(ordered_topics)
     t_lines: List[str] = []
@@ -819,8 +844,9 @@ def agents_block(
         for f in _rank_facts(proj_facts or []):
             if str(f.get("kind") or "").lower() not in ("handoff", "todo"):
                 continue
-            if age_seconds(f.get("created_at")) > 7 * 86400:
-                continue  # stale handoffs must not occupy L0
+            protected = int(f.get("pinned") or 0) or int(f.get("user_authored") or 0)
+            if age_seconds(f.get("created_at")) > 7 * 86400 and not protected:
+                continue  # stale automatic handoffs must not occupy L0
             handoff = (
                 f"- [交接 {short_id(f['fact_id'])}] "
                 f"{_clip_line(f.get('content') or '', 90)}"

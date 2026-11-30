@@ -17,7 +17,9 @@ from urllib.parse import parse_qs, urlparse
 from . import __version__
 from .attribution import resolve_source
 from .compiler import compile_project, consume_inbox, read_shadow_file
+from .consolidate import run_consolidation, undo_consolidation
 from .daemon import Daemon, run_sync
+from .learn import DEFAULT_SETTINGS, get_settings, run_learn_pass, update_settings
 from .onboard import inspect_agents
 from .observe import (
     add_exclusions,
@@ -117,7 +119,7 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/":
                 from .web_ui import HTML
 
-                self._send(200, HTML.encode("utf-8"), "text/html; charset=utf-8", cache=True)
+                self._send(200, HTML.encode("utf-8"), "text/html; charset=utf-8", cache=False)
             elif path == "/api/status":
                 self._json(self._api_status())
             elif path == "/api/projects":
@@ -128,6 +130,12 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(self._api_sessions(qs))
             elif path == "/api/shadow":
                 self._json(self._api_shadow(qs))
+            elif path == "/api/settings":
+                self._json(self._api_settings())
+            elif path == "/api/review":
+                self._json(self._api_review(qs))
+            elif path == "/api/consolidate/runs":
+                self._json(self._api_consolidate_runs())
             elif path == "/api/agents":
                 self._json({"ok": True, "agents": inspect_agents(self.state.store, self.state.home)})
             elif path == "/api/observe":
@@ -167,6 +175,14 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if path == "/api/facts":
                 self._json(self._api_write_fact(body))
+            elif path == "/api/settings":
+                self._json(self._api_update_settings(body))
+            elif path == "/api/review/decide":
+                self._json(self._api_review_decide(body))
+            elif path == "/api/consolidate/run":
+                self._json(self._api_consolidate_run(body))
+            elif path == "/api/consolidate/undo":
+                self._json(self._api_consolidate_undo(body))
             elif path == "/api/sync":
                 self._json(self._api_sync(body))
             elif path == "/api/compile":
@@ -179,6 +195,12 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(self._api_observe_exclude(body))
             elif path == "/api/observe/audit":
                 self._json(self._api_observe_audit(body))
+            elif path.startswith("/api/facts/") and path.endswith("/pin"):
+                fid = path[len("/api/facts/") : -len("/pin")].strip("/")
+                self._json(self._api_fact_pin(fid, body))
+            elif path.startswith("/api/topics/") and path.endswith("/pin"):
+                tid = path[len("/api/topics/") : -len("/pin")].strip("/")
+                self._json(self._api_topic_pin(tid, body))
             elif path.startswith("/api/facts/") and path.endswith("/forget"):
                 fid = path[len("/api/facts/") : -len("/forget")].strip("/")
                 self._json(self._api_forget(fid, body))
@@ -409,6 +431,106 @@ class Handler(BaseHTTPRequestHandler):
             raise ValueError("label required (correct|wrong|na)")
         return audit_event(
             self.state.store, session_id, label, str(body.get("note") or "")
+        )
+
+    # -- switch ②/③ endpoints ------------------------------------------------
+
+    def _api_settings(self) -> Dict[str, Any]:
+        store = self.state.store
+        undo_run = store.latest_undoable_run()
+        return {
+            "ok": True,
+            "settings": get_settings(store),
+            "pending_count": len(store.list_pending_facts()),
+            "runs": store.list_consolidation_runs(10),
+            "undoable_run_id": undo_run["run_id"] if undo_run else None,
+        }
+
+    def _api_update_settings(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        payload = body.get("settings") if isinstance(body.get("settings"), dict) else body
+        values = {k: v for k, v in payload.items() if k in DEFAULT_SETTINGS}
+        if not values:
+            raise ValueError("no known setting keys supplied")
+        return {"ok": True, "settings": update_settings(self.state.store, **values)}
+
+    def _api_fact_pin(self, fact_id: str, body: Dict[str, Any]) -> Dict[str, Any]:
+        pinned = bool(body.get("pinned", True))
+        fact = self.state.store.set_fact_pinned(fact_id, pinned)
+        self._recompile(fact.get("project_id"))
+        return {"ok": True, "fact": fact, "pinned": pinned}
+
+    def _api_topic_pin(self, topic_id: str, body: Dict[str, Any]) -> Dict[str, Any]:
+        pinned = bool(body.get("pinned", True))
+        topic = self.state.store.set_topic_pinned(topic_id, pinned)
+        self._recompile(topic.get("project_id"))
+        return {"ok": True, "topic": topic, "pinned": pinned}
+
+    def _api_review(self, qs: Dict[str, str]) -> Dict[str, Any]:
+        store = self.state.store
+        facts = store.list_pending_facts(qs.get("project_id") or None)
+        return {"ok": True, "count": len(facts), "facts": facts, "pending": facts}
+
+    def _api_review_decide(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        store = self.state.store
+        action = str(body.get("action") or "").strip().lower()
+        project_id = body.get("project_id") or None
+        if action == "approve_all":
+            facts = store.list_pending_facts(project_id)
+            results = [
+                store.approve_pending_fact(f.get("fact_id") or "")
+                for f in facts
+            ]
+            self._recompile(project_id)
+            return {"ok": True, "action": action, "count": len(results), "results": results}
+        fact_id = body.get("fact_id") or body.get("id")
+        if not fact_id:
+            raise ValueError("fact_id required")
+        if action == "approve":
+            result = store.approve_pending_fact(
+                str(fact_id),
+                content=body.get("content"),
+                kind=body.get("kind"),
+            )
+            fact = store.get_fact(str(fact_id))
+            self._recompile(fact.get("project_id") if fact else project_id)
+            return {"ok": True, "action": action, **result}
+        if action == "reject":
+            result = store.reject_pending_fact(
+                str(fact_id), str(body.get("reason") or "rejected by user")
+            )
+            fact = store.get_fact(str(fact_id))
+            self._recompile(fact.get("project_id") if fact else project_id)
+            return {"ok": True, "action": action, **result}
+        raise ValueError("action must be approve | reject | approve_all")
+
+    def _api_consolidate_runs(self) -> Dict[str, Any]:
+        runs = self.state.store.list_consolidation_runs(10)
+        return {"ok": True, "count": len(runs), "runs": runs}
+
+    def _api_consolidate_run(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        store = self.state.store
+        project_id = body.get("project_id") or None
+        learn_result = None
+        if body.get("learn_now"):
+            learn_result = run_learn_pass(
+                store,
+                project_id=project_id,
+                use_llm=False if body.get("no_llm") else None,
+            )
+            if body.get("learn_only"):
+                return {"ok": True, "learn": learn_result}
+        report = run_consolidation(
+            store,
+            project_id=project_id,
+            dry_run=bool(body.get("dry_run")),
+            use_llm=False if body.get("no_llm") else None,
+            trigger=str(body.get("trigger") or "manual"),
+        )
+        return {"ok": True, **report, "learn": learn_result}
+
+    def _api_consolidate_undo(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        return undo_consolidation(
+            self.state.store, body.get("run_id") or None
         )
 
     def _recompile(self, project_id: Optional[str]) -> None:
