@@ -1258,22 +1258,49 @@ def compile_project(
 
 
 def read_shadow_file(root: Path, filename: str) -> Dict[str, Any]:
-    """Read one compiled shadow file plus its live token estimate."""
+    """Read one compiled shadow file (including ``topics/*.md``) plus its live token estimate."""
+    root_path = Path(root)
+    topics_dir = root_path / AGENTS_DIR / "topics"
+    topic_files: List[str] = []
+    if topics_dir.is_dir():
+        try:
+            topic_files = sorted(
+                f"topics/{p.name}"
+                for p in topics_dir.glob("*.md")
+                if p.is_file()
+            )
+        except OSError:
+            topic_files = []
+
     allowed = {
-        "MEMORY.md": Path(root) / AGENTS_DIR / "MEMORY.md",
-        "MAP.md": Path(root) / AGENTS_DIR / "MAP.md",
-        "AGENTS.md": Path(root) / "AGENTS.md",
-        "decisions.md": Path(root) / AGENTS_DIR / "decisions.md",
-        "LIVE_PULSE.md": Path(root) / AGENTS_DIR / "LIVE_PULSE.md",
-        "sessions/index.md": Path(root) / AGENTS_DIR / "sessions" / "index.md",
-        "sessions/latest.md": Path(root) / AGENTS_DIR / "sessions" / "latest.md",
-        "inbox.processed.jsonl": Path(root) / AGENTS_DIR / "inbox.processed.jsonl",
+        "MEMORY.md": root_path / AGENTS_DIR / "MEMORY.md",
+        "MAP.md": root_path / AGENTS_DIR / "MAP.md",
+        "AGENTS.md": root_path / "AGENTS.md",
+        "decisions.md": root_path / AGENTS_DIR / "decisions.md",
+        "LIVE_PULSE.md": root_path / AGENTS_DIR / "LIVE_PULSE.md",
+        "sessions/index.md": root_path / AGENTS_DIR / "sessions" / "index.md",
+        "sessions/latest.md": root_path / AGENTS_DIR / "sessions" / "latest.md",
+        "inbox.processed.jsonl": root_path / AGENTS_DIR / "inbox.processed.jsonl",
     }
     path = allowed.get(filename)
+    if path is None and re.match(r"^topics/[A-Za-z0-9._\u4e00-\u9fff-]+\.md$", str(filename)):
+        cand = (root_path / AGENTS_DIR / filename).resolve()
+        try:
+            if cand.parent == topics_dir.resolve():
+                path = cand
+        except OSError:
+            path = None
     if path is None:
         raise KeyError(f"unknown shadow file: {filename}")
     if not path.exists():
-        return {"file": filename, "path": str(path), "exists": False, "content": "", "est_tokens": 0}
+        return {
+            "file": filename,
+            "path": str(path),
+            "exists": False,
+            "content": "",
+            "est_tokens": 0,
+            "topic_files": topic_files,
+        }
     try:
         content = path.read_text(encoding="utf-8", errors="replace")
     except OSError:
@@ -1286,4 +1313,5 @@ def read_shadow_file(root: Path, filename: str) -> Dict[str, Any]:
         "est_tokens": estimate_tokens(content),
         "bytes": len(content.encode("utf-8")),
         "mtime": path.stat().st_mtime if path.exists() else None,
+        "topic_files": topic_files,
     }

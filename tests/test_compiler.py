@@ -536,3 +536,30 @@ def test_compile_is_idempotent(store, proj):
     first = C.compile_project(store, proj)
     second = C.compile_project(store, proj)
     assert first["written"] and not second["written"]
+
+
+def test_read_shadow_file_lists_and_reads_topics_safely(store, tmp_path):
+    from shadow_memory import compiler
+
+    root = tmp_path / "topic-preview-proj"
+    root.mkdir()
+    proj = store.ensure_project(str(root))
+    store.upsert_topic(
+        project_id=proj["project_id"],
+        slug="auth-flow",
+        title="鉴权模块",
+        one_liner="Token 刷新与会话校验规则",
+        body_md="## 核心结论\n- Access token 有效期 15m，Refresh token 7d。",
+    )
+    compiler.compile_project(store, proj, force_agents_sync=True)
+
+    mem = compiler.read_shadow_file(root, "MEMORY.md")
+    assert "topics/auth-flow.md" in mem["topic_files"]
+
+    topic = compiler.read_shadow_file(root, "topics/auth-flow.md")
+    assert topic["exists"] is True
+    assert "Access token 有效期 15m" in topic["content"]
+    assert topic["est_tokens"] > 0
+
+    with pytest.raises(KeyError):
+        compiler.read_shadow_file(root, "topics/../MEMORY.md")

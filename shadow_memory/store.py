@@ -1250,7 +1250,7 @@ class Store:
 
     def list_consolidation_items(self, run_id: str) -> List[Dict[str, Any]]:
         rows = self._conn.execute(
-            "SELECT * FROM consolidation_item WHERE run_id=? ORDER BY created_at, item_id",
+            "SELECT * FROM consolidation_item WHERE run_id=? ORDER BY rowid ASC",
             (run_id,),
         ).fetchall()
         out: List[Dict[str, Any]] = []
@@ -1266,7 +1266,7 @@ class Store:
 
     def list_consolidation_runs(self, limit: int = 10) -> List[Dict[str, Any]]:
         rows = self._conn.execute(
-            "SELECT * FROM consolidation_run ORDER BY COALESCE(finished_at, started_at) DESC "
+            "SELECT * FROM consolidation_run ORDER BY COALESCE(finished_at, started_at) DESC, rowid DESC "
             "LIMIT ?",
             (int(limit),),
         ).fetchall()
